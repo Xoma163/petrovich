@@ -1,6 +1,7 @@
 import io
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
+from requests.exceptions import RequestException
 
 from apps.bot.core.messages.attachments.photo import PhotoAttachment
 
@@ -22,7 +23,11 @@ class ThumbnailMixin:
         thumb_file = PhotoAttachment()
         thumb_file.parse(_bytes=self.thumbnail_bytes, url=self.thumbnail_url)
 
-        thumbnail_bytes = self.make_thumbnail(thumb_file, max_size=max_size, _format=_format)
+        try:
+            thumbnail_bytes = self.make_thumbnail(thumb_file, max_size=max_size, _format=_format)
+        except (RequestException, UnidentifiedImageError):
+            # A missing or invalid optional preview must not block the attachment upload.
+            return
         thumbnail_att = PhotoAttachment()
         thumbnail_att.content = thumbnail_bytes
         with Image.open(io.BytesIO(thumbnail_bytes)) as image:

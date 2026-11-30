@@ -1,11 +1,16 @@
+from io import BytesIO
 from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase
+from PIL import Image
+from requests import Response
+from requests.exceptions import HTTPError
 
 from apps.bot.core.bot.telegram.tg_bot import TgBot
 from apps.bot.core.chat_actions import ChatActionEnum
 from apps.bot.core.messages.attachments.photo import PhotoAttachment
 from apps.bot.core.messages.attachments.sticker import StickerAttachment
+from apps.bot.core.messages.attachments.video import VideoAttachment
 from apps.bot.core.messages.response_message import ResponseMessageItem
 
 
@@ -24,6 +29,49 @@ class TgBotAttachmentRoutingTestCase(SimpleTestCase):
         chat_action_sender.assert_called_once_with(bot, ChatActionEnum.CHOOSE_STICKER, 123, None)
         send_sticker.assert_called_once_with(rmi)
         self.assertEqual(result, {"ok": True})
+
+    @patch("apps.bot.core.bot.telegram.tg_bot.ChatActionSender")
+    @patch.object(PhotoAttachment, "download_content")
+    def test_video_upload_does_not_require_a_working_thumbnail(self, download_thumbnail, chat_action_sender):
+        bot = TgBot.__new__(TgBot)
+        bot.api_handler = Mock()
+        video = VideoAttachment()
+        video.content = b"video bytes"
+        video.thumbnail_url = "https://i.ytimg.com/vi/example/maxresdefault.jpg"
+        rmi = ResponseMessageItem(attachments=[video], peer_id=123)
+        missing = Response()
+        missing.status_code = 404
+        for error in (HTTPError(response=missing), None):
+            with self.subTest(error=error):
+                download_thumbnail.reset_mock()
+                bot.api_handler.send_video.reset_mock()
+                download_thumbnail.side_effect = error
+                download_thumbnail.return_value = b"not an image"
+
+                bot.send_video(rmi)
+
+                download_thumbnail.assert_called_once_with()
+                bot.api_handler.send_video.assert_called_once()
+                files = bot.api_handler.send_video.call_args.kwargs["files"]
+                self.assertEqual(set(files), {"video"})
+                self.assertEqual(files["video"].getvalue(), video.content)
+
+    @patch("apps.bot.core.bot.telegram.tg_bot.ChatActionSender")
+    def test_video_upload_includes_a_valid_thumbnail(self, chat_action_sender):
+        bot = TgBot.__new__(TgBot)
+        bot.api_handler = Mock()
+        video = VideoAttachment()
+        video.content = b"video bytes"
+        thumbnail = BytesIO()
+        Image.new("RGB", (640, 360)).save(thumbnail, "PNG")
+        video.thumbnail_bytes = thumbnail.getvalue()
+
+        bot.send_video(ResponseMessageItem(attachments=[video], peer_id=123))
+
+        files = bot.api_handler.send_video.call_args.kwargs["files"]
+        with Image.open(files["thumbnail"]) as image:
+            self.assertEqual(image.size, (320, 180))
+            self.assertEqual(image.format, "JPEG")
 
 
 class TgBotInlineRoutingTestCase(SimpleTestCase):

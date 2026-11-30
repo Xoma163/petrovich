@@ -591,6 +591,11 @@ lets `yt-dlp` choose its own HTTP chunking defaults; do not reintroduce a projec
 The project installs the `yt-dlp[deno]` extra because current YouTube extraction requires a JavaScript challenge
 runtime for some otherwise public videos. The YouTube parser first checks `PATH`, then explicitly checks for the
 `deno` executable beside the active virtualenv Python so systemd services do not depend on a global Deno install.
+The project uses `yt-dlp` 2026.11.23 or newer for current YouTube player compatibility. YouTube may still
+temporarily reject unauthenticated extraction with a bot check, as seen for the link in issue #1123.
+Custom Telegram attachment thumbnails are optional: if the source is unreachable (including HTTP 404) or
+Pillow cannot identify the image, send the attachment without a custom thumbnail. YouTube can advertise a
+`maxresdefault.jpg` thumbnail that returns 404 even when the video downloads successfully.
 The shared byte downloader retries the complete `yt-dlp` download up to three times after network read timeouts,
 truncated HTTP responses, or HTTP 500/502/503/504 errors, with a two-second delay between attempts. Each attempt performs a fresh extraction so a
 subsequent attempt can select another media CDN host.
