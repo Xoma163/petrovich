@@ -82,10 +82,11 @@ class InstagramParser:
             # decline_btn.click()
 
             wait = WebDriverWait(web_driver, 5)
-            wait.until(lambda x: any(key in x.page_source for key in self.API_DATA_KEYS))
+            wait.until(self._has_media_data)
             return web_driver.page_source
         except TimeoutException:
             self.check_request_errors(web_driver.page_source)
+            self._check_login_redirect(web_driver)
             if log_timeout:
                 try:
                     path = urlsplit(web_driver.current_url).path
@@ -96,6 +97,21 @@ class InstagramParser:
             raise
         finally:
             web_driver.quit()
+
+    def _has_media_data(self, web_driver):
+        self._check_login_redirect(web_driver)
+        page_source = web_driver.page_source
+        return any(key in page_source for key in self.API_DATA_KEYS)
+
+    @staticmethod
+    def _check_login_redirect(web_driver):
+        try:
+            path = urlsplit(web_driver.current_url).path
+        except (WebDriverException, ReadTimeoutError, ValueError):
+            return
+        if path.rstrip("/") == "/accounts/login":
+            logging.getLogger('bot').warning('Instagram redirected to login')
+            raise PWarning("Instagram требует входа в аккаунт. Бот не может скачать публикацию. Попробуйте позже")
 
     def check_request_errors(self, page_source):
         if self.INAPPROPRIATE_CONTENT in BeautifulSoup(page_source, 'html.parser').get_text():

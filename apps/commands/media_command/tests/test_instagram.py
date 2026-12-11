@@ -62,7 +62,7 @@ class InstagramParserTests(SimpleTestCase):
     @patch("apps.connectors.parsers.media_command.instagram.WebDriverWait")
     @patch("apps.connectors.parsers.media_command.instagram.get_web_driver")
     def test_webdriver_wait_accepts_logged_out_reels_feed(self, get_web_driver, web_driver_wait):
-        driver = Mock(page_source=self.reels_feed_page(["Dfe4_bAAFJN"]))
+        driver = Mock(page_source=self.reels_feed_page(["Dfe4_bAAFJN"]), current_url="https://www.instagram.com/reels/Dfe4_bAAFJN/")
         get_web_driver.return_value = driver
         web_driver_wait.return_value.until.side_effect = lambda predicate: self.assertTrue(predicate(driver))
 
@@ -70,6 +70,31 @@ class InstagramParserTests(SimpleTestCase):
             InstagramParser()._get_instagram_request("https://www.instagram.com/reels/Dfe4_bAAFJN/"),
             driver.page_source,
         )
+        driver.quit.assert_called_once_with()
+
+    @patch("apps.connectors.parsers.media_command.instagram.get_web_driver")
+    def test_login_redirect_stops_wait_without_retry(self, get_driver):
+        driver = get_driver.return_value
+        driver.current_url = "https://www.instagram.com/accounts/login/?next=/reel/example/#private"
+
+        with self.assertLogs("bot", "WARNING") as logs, self.assertRaisesMessage(PWarning, "Instagram требует входа"):
+            InstagramParser().get_data("https://www.instagram.com/reel/example/")
+
+        get_driver.assert_called_once_with()
+        driver.quit.assert_called_once_with()
+        self.assertEqual(logs.output, ["WARNING:bot:Instagram redirected to login"])
+
+    @patch("apps.connectors.parsers.media_command.instagram.get_web_driver")
+    def test_login_redirect_on_navigation_timeout(self, get_driver):
+        driver = get_driver.return_value
+        driver.get.side_effect = TimeoutException()
+        driver.current_url = "https://www.instagram.com/accounts/login"
+        driver.page_source = "<html></html>"
+
+        with self.assertRaisesMessage(PWarning, "Instagram требует входа"):
+            InstagramParser().get_data("https://www.instagram.com/reel/example/")
+
+        get_driver.assert_called_once_with()
         driver.quit.assert_called_once_with()
 
     @patch("apps.shared.decorators.time.sleep")

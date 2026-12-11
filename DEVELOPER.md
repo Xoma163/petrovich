@@ -532,6 +532,8 @@ What it does:
   falling through to the generic unknown-content parser error
 - retries Selenium's local-driver read timeout and maps final failure to the same user-facing availability warning
   instead of an internal error
+- detects `/accounts/login/` redirects during the media wait and on navigation timeout. The bot reports
+  that Instagram requires login without retrying or logging the redirect URL.
 - retries unrecognized Instagram page-load or data-wait timeouts in a fresh browser (four attempts total),
   but reports recognized viewing restrictions immediately. On the last Selenium timeout it logs the page
   title and URL path, not query parameters, fragments, or page HTML.
