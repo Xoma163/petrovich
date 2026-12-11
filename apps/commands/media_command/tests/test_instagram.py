@@ -1,6 +1,7 @@
 import json
 from unittest.mock import Mock, patch
 
+import requests
 from django.test import SimpleTestCase
 from selenium.common import TimeoutException
 from urllib3.exceptions import ReadTimeoutError
@@ -10,6 +11,11 @@ from apps.shared.exceptions import PWarning
 
 
 class InstagramParserTests(SimpleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.http = self.enterContext(patch("apps.connectors.parsers.media_command.instagram.requests.get"))
+        self.http.return_value.status_code = 503
+
     @staticmethod
     def reels_feed_page(codes):
         feed = {
@@ -32,6 +38,95 @@ class InstagramParserTests(SimpleTestCase):
             + json.dumps(payload)
             + '</script>'
         )
+
+    @patch.object(InstagramParser, "_get_instagram_request")
+    def test_http_reel_skips_browser_and_drops_query(self, browser):
+        page = self.reels_feed_page(["other", "wanted"]).replace(' data-processed="true"', "")
+        self.http.return_value = Mock(status_code=200, content=page.encode())
+        with self.assertLogs("bot", "INFO") as logs:
+            data = InstagramParser().get_data("https://instagram.com/reels/wanted/?igsh=private")
+        self.assertRegex(logs.output[0], r"route=http kind=reels reason=ok http_ms=\d+$")
+        self.assertNotIn("private", str(logs.output))
+        self.assertEqual(data.items[0].download_url, "https://example.com/wanted.mp4")
+        self.assertEqual(data.caption, "")
+        self.assertEqual(self.http.call_args.args, ("https://www.instagram.com/reel/wanted/",))
+        self.assertFalse(self.http.call_args.kwargs["allow_redirects"])
+        browser.assert_not_called()
+
+    @staticmethod
+    def post_page(**fields):
+        media = {"code": "wanted", "caption": {"text": "Post caption"}, **fields}
+        payload = {"xig_polaris_media": {"if_not_gated_logged_out": media}}
+        return f'<script type="application/json">{json.dumps(payload)}</script>'.encode()
+
+    @patch.object(InstagramParser, "_get_instagram_request")
+    def test_http_posts_preserve_caption_and_order(self, browser):
+        photo = {"image_versions2": {"candidates": [{"url": "https://example.com/photo.jpg"}]}}
+        video = {"video_versions": [{"url": "https://example.com/video.mp4"}]}
+        for path, fields, filenames in (
+            ("p", photo, ["photo.jpg"]),
+            ("p", video, ["video.mp4"]),
+            ("tv", video, ["video.mp4"]),
+            ("p", {"carousel_media": [video, photo], "carousel_media_count": 2}, ["video.mp4", "photo.jpg"]),
+        ):
+            with self.subTest(path=path, filenames=filenames):
+                self.http.return_value = Mock(status_code=200, content=self.post_page(**fields))
+                data = InstagramParser().get_data(f"https://instagram.com/{path}/wanted/?img_index=2")
+                self.assertEqual(self.http.call_args.args, ("https://www.instagram.com/p/wanted/",))
+                self.assertEqual(data.caption, "Post caption")
+                self.assertEqual([x.download_url for x in data.items], [f"https://example.com/{f}" for f in filenames])
+        browser.assert_not_called()
+
+    @patch.object(InstagramParser, "_get_instagram_request")
+    def test_http_invalid_posts_log_fallback_without_private_data(self, browser):
+        browser.return_value = self.reels_feed_page(["wanted"])
+        url = "https://instagram.com/p/wanted/?igsh=private"
+        video = {"video_versions": [{"url": "https://example.com/video.mp4"}]}
+        for fields, reason in (
+            ({"carousel_media": [video, {}]}, "incomplete_media"),
+            ({"carousel_media": [video], "carousel_media_count": 2}, "incomplete_media"),
+            ({"code": "other", **video}, "shortcode_mismatch"),
+            ({"video_versions": [{"url": "http://example.com/video.mp4"}]}, "invalid_url"),
+        ):
+            with self.subTest(reason=reason):
+                browser.reset_mock()
+                self.http.return_value = Mock(status_code=200, content=self.post_page(**fields))
+                with self.assertLogs("bot", "INFO") as logs:
+                    InstagramParser().get_data(url)
+                browser.assert_called_once_with(url)
+                self.assertIn(f"route=selenium_fallback kind=p reason={reason} http_ms=", logs.output[0])
+                self.assertNotIn("private", str(logs.output))
+                self.assertNotIn("wanted", str(logs.output))
+
+    @patch.object(InstagramParser, "_get_instagram_request")
+    def test_share_uses_browser_directly(self, browser):
+        url = "https://instagram.com/share/private/"
+        browser.return_value = self.post_page(video_versions=[{"url": "https://example.com/video.mp4"}]).decode().replace(
+            '<script ', '<script data-content-len="1000" data-processed="true" '
+        )
+        with self.assertLogs("bot", "INFO") as logs:
+            InstagramParser().get_data(url)
+        self.http.assert_not_called()
+        browser.assert_called_once_with(url)
+        self.assertIn("route=selenium_direct", logs.output[0])
+        self.assertNotIn("private", str(logs.output))
+
+    @patch.object(InstagramParser, "_get_instagram_request")
+    def test_http_misses_use_browser(self, browser):
+        browser.return_value = self.reels_feed_page(["wanted"])
+        url = "https://www.instagram.com/reel/wanted/"
+        for result in (
+            requests.Timeout(),
+            Mock(status_code=302),
+            Mock(status_code=200, content=self.reels_feed_page(["other"]).encode()),
+            Mock(status_code=200, content=b'<script type="application/json">{"xig_polaris_media":</script>'),
+        ):
+            with self.subTest(result=result):
+                self.http.side_effect = [result]
+                browser.reset_mock()
+                data = InstagramParser().get_data(url)
+                self.assertEqual(data.items[0].download_url, "https://example.com/wanted.mp4")
+                browser.assert_called_once_with(url)
 
     @patch.object(InstagramParser, "_get_instagram_request")
     def test_logged_out_feed_selects_requested_reel_not_recommendation(self, request):

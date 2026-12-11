@@ -265,7 +265,8 @@ class MediaErrorTests(SimpleTestCase):
                     service._get_content_by_url("https://www.tiktok.com/@user/video/1")
                 service.service.get_video.assert_called_once()
 
-    def test_instagram_empty_page_is_not_reported_as_deleted(self):
+    @patch("apps.connectors.parsers.media_command.instagram.requests.get", side_effect=requests.Timeout)
+    def test_instagram_empty_page_is_not_reported_as_deleted(self, _http):
         with patch.object(InstagramParser, "_get_instagram_request", return_value=None):
             with self.assertRaises(PWarning) as caught:
                 InstagramParser().get_data("https://www.instagram.com/p/test/")

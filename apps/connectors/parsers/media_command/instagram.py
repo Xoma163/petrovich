@@ -1,14 +1,17 @@
 import json
 import logging
 import re
+from time import monotonic
 from urllib.parse import urlsplit
 
+import requests
 from bs4 import BeautifulSoup
 from selenium.common import TimeoutException, WebDriverException
 from selenium.webdriver.support.ui import WebDriverWait
 from urllib3.exceptions import ReadTimeoutError
 
 from apps.connectors.parsers.web_driver import get_web_driver
+from apps.connectors.utils import get_default_headers
 from apps.shared.exceptions import PWarning, PError
 
 
@@ -29,6 +32,23 @@ class InstagramParser:
         if is_story:
             raise PWarning("Скачивание историй Instagram пока не поддерживается")
 
+        logger = logging.getLogger("bot")
+        if match := re.fullmatch(r"/(reels?|p|tv)/([A-Za-z0-9_-]+)/?", urlsplit(url).path):
+            kind, code = match.groups()
+            started = monotonic()
+            data, reason = self._try_http_media(code, is_reel=kind in ("reel", "reels"))
+            logger.info(
+                "Instagram metadata route=%s kind=%s reason=%s http_ms=%d",
+                "http" if data else "selenium_fallback",
+                kind,
+                reason,
+                round((monotonic() - started) * 1000),
+            )
+            if data:
+                return data
+        else:
+            logger.info("Instagram metadata route=selenium_direct reason=unsupported_path")
+
         try:
             page_source = self._get_instagram_request(url)
             if not page_source:
@@ -47,9 +67,7 @@ class InstagramParser:
             raise PWarning("Instagram ограничил просмотр этой публикации. Бот не может её скачать без входа")
 
         try:
-            all_scripts = bs4.select('script[type="application/json"][data-content-len][data-processed]')
-            api_scripts = [x for x in all_scripts if any(key in x.text for key in self.API_DATA_KEYS)]
-            media = self._get_media(api_scripts, shortcode=shortcode)
+            media = self._media_from_scripts(bs4, shortcode, processed=True)
         except (PError, PWarning):
             raise
         except Exception:
@@ -59,6 +77,55 @@ class InstagramParser:
         if not data.items:
             raise PWarning("Не удалось получить медиа из Instagram. Возможно, этот тип публикации не поддерживается")
         return data
+
+    def _media_from_scripts(self, soup, shortcode, processed=False):
+        # Raw HTML has no browser-added data-processed marker.
+        selector = 'script[type="application/json"]'
+        if processed:
+            selector += '[data-content-len][data-processed]'
+        scripts = soup.select(selector)
+        api_scripts = (script for script in scripts if any(key in script.text for key in self.API_DATA_KEYS))
+        return self._get_media(api_scripts, shortcode=shortcode)
+
+    def _try_http_media(self, shortcode, is_reel):
+        path = "reel" if is_reel else "p"
+        headers = {
+            **get_default_headers(),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+        }
+        try:
+            response = requests.get(
+                f"https://www.instagram.com/{path}/{shortcode}/", headers=headers, timeout=2, allow_redirects=False
+            )
+            if response.status_code != 200:
+                return None, f"http_{response.status_code}"
+            page = response.content.decode("utf-8")
+            if self._has_age_restriction(page) or self.INAPPROPRIATE_CONTENT in page:
+                return None, "restricted"
+            media = self._media_from_scripts(BeautifulSoup(page, "html.parser"), shortcode)
+            if media.get("code") != shortcode:
+                return None, "shortcode_mismatch"
+            carousel = media.get("carousel_media")
+            if is_reel and (not media.get("video_versions") or carousel):
+                return None, "unexpected_reel"
+            data = self._parse_media(media, skip_caption=is_reel)
+            expected = len(carousel) if carousel is not None else 1
+            declared = media.get("carousel_media_count")
+            if not data.items or len(data.items) != expected or (declared and declared != expected):
+                return None, "incomplete_media"
+            if not all(item.download_url.startswith("https://") for item in data.items):
+                return None, "invalid_url"
+            return data, "ok"
+        except requests.Timeout:
+            return None, "timeout"
+        except requests.RequestException:
+            return None, "request_error"
+        except (PWarning, PError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return None, "unusable_payload"
 
     def _get_instagram_request(self, url):
         for _ in range(3):

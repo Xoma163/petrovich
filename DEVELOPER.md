@@ -525,6 +525,13 @@ What it does:
 
 - detects media URLs in user messages
 - extracts Instagram media from both older `xdt_api__v1__...` page JSON and newer `xig_polaris_media` page JSON
+- tries direct HTML for `/reel/` and `/reels/` via `/reel/`, and `/p/` and `/tv/` via `/p/`.
+  The request strips query parameters, disables redirects and uses a two-second socket timeout.
+  A matching shortcode and complete HTTPS attachments are required. On failure Selenium gets the
+  original URL. Other supported links such as `/share/` go directly to Selenium.
+  Search `logs/debug.log` for `Instagram metadata route=` (`http`, `selenium_fallback` or
+  `selenium_direct`). These INFO records describe metadata routing, not CDN or Telegram delivery.
+  They include a reason and, when HTTP was attempted, the link kind and elapsed `http_ms`.
 - searches Instagram's nested bootstrap JSON recursively because media payloads can move between `require` entries
 - supports the logged-out `xig_logged_out_reels_feed.edges[].node` payload used by Reels pages;
   selects the node matching the URL shortcode rather than downloading a recommended reel
