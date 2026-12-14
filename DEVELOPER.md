@@ -501,6 +501,7 @@ response parser accepts both GPT Image base64 payloads and DALL-E URL payloads, 
 constructing the bot attachment.
 OpenAI quota errors can use either `insufficient_quota` or `credit_balance_exhausted`; both are mapped to the same
 user-facing balance warning rather than the generic OpenAI API error.
+For stored keys, `expired_secret_key` tells the user to replace the expired key via `/gpt ключ` in a private chat.
 Each `ImageDrawModel` row now represents one API model rather than one size/quality combination. `width`, `height`,
 and `quality` are the defaults; `supported_sizes` and `supported_qualities` validate per-request overrides. The
 `0005_normalize_image_draw_models` migration consolidates legacy variants and repoints profile and preset foreign

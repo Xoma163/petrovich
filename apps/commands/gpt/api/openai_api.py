@@ -33,6 +33,7 @@ class OpenAIAPI(GPTAPI, ABC):
         "credit_balance_exhausted": "Закончились деньги((",
         "insufficient_quota": "Закончились деньги((",
         "invalid_api_key": "Некорректный API KEY. Проверьте свой ключ",
+        "expired_secret_key": "Срок действия API-ключа истёк. Отправьте мне в личные сообщения: /gpt ключ НОВЫЙ_КЛЮЧ",
         "rate_limit_exceeded": "Слишком большой запрос",
         "model_not_found": "Модель не существует или у вас нет к ней доступа",
     }

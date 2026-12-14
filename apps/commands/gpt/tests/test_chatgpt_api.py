@@ -106,6 +106,23 @@ class ChatGPTImageGenerationTests(SimpleTestCase):
 
 
 class ChatGPTErrorTests(SimpleTestCase):
+    def test_expired_secret_key_prompts_for_replacement_in_private(self):
+        api = ChatGPTAPI(api_key="test-key", log_filter={})
+        response = Mock(status_code=401)
+        response.json.return_value = {
+            "error": {
+                "message": "Your API key has expired.",
+                "type": "invalid_request_error",
+                "code": "expired_secret_key",
+            }
+        }
+        api.requests.post = Mock(return_value=response)
+
+        with self.assertRaisesMessage(
+            PError, "Срок действия API-ключа истёк. Отправьте мне в личные сообщения: /gpt ключ НОВЫЙ_КЛЮЧ"
+        ):
+            api.do_request("https://api.openai.com/v1/responses", json={})
+
     def test_credit_balance_exhausted_returns_quota_error(self):
         api = ChatGPTAPI(api_key="test-key", log_filter={})
         response = Mock(status_code=429)
