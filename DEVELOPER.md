@@ -419,6 +419,14 @@ and `gpt-6-luna` in both `CompletionsModel` and `VisionModel` following issue #1
 directly through the ORM, not seeded by a migration; existing rows and defaults were preserved.
 Prices use OpenAI's Standard short-context rates, checked against
 https://developers.openai.com/api/docs/pricing on 2026-11-03 (Samara time).
+On 2026-12-14, both local and production `chatgpt` text and vision catalogs were restricted to GPT-6
+via the ORM, with `gpt-6.2-sol` as the default for both. Removed selections in profiles and presets
+now follow the default; explicit GPT-6 selections were preserved. The seven models are `gpt-6-luna`,
+`gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.3-astra`.
+Image generation, voice recognition and other providers have separate catalogs. For new API keys,
+`GPTKeyMixin` passes the provider's current default `CompletionsModel` to `check_key()`, not the
+user's selected model. Without a default the command reports a configuration error before sending
+a request or storing the key.
 The current cost schema does not represent cache-write rates or long-context surcharges.
 The existing `_set_gpt_5_payload()` guard only applies reasoning, verbosity, and web-search settings
 to names containing `gpt-5`; GPT-6 models currently use API defaults without those overrides.
@@ -434,6 +442,12 @@ Qwen remains an internal API client for punctuation restoration after Whisper tr
 or provider wrapper. `/qwen`, `/grok`, and `/gwtf` have been removed.
 Migration `0008` removes Grok from provider choices without deleting existing provider rows,
 models, encrypted keys, presets, or usage history. Historical migrations remain unchanged.
+On 2026-12-14, the obsolete `grok` and `claude` provider rows and their dependent data were
+removed separately via the ORM from both production and local databases. The remaining providers
+are `chatgpt`, `hermes`, and `qwen`. `Provider.name` is a string, not a PostgreSQL enum.
+Each host has a verified `grok-claude.json.fernet` backup under the application user's
+`~/petrovich-retired-20261214-*/` directory. It contains a Django JSON fixture encrypted with
+that environment's `FERNET_SECRET_KEY`. Preserve the corresponding key for recovery.
 
 Chat history summaries use `/gpt wtf [prompt] [N=50]`; a trailing integer is also accepted.
 Without a prompt, the bot summarizes the conversation. A replied-to/forwarded message selects the

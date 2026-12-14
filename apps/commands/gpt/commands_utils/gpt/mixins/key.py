@@ -1,7 +1,7 @@
 from apps.bot.core.messages.response_message import ResponseMessageItem, ResponseMessage
 from apps.commands.gpt.api.base import GPTAPI
 from apps.commands.gpt.enums import GPTProviderEnum
-from apps.commands.gpt.models import ProfileGPTSettings
+from apps.commands.gpt.models import CompletionsModel, ProfileGPTSettings
 from apps.commands.gpt.protocols import GPTCommandProtocol
 from apps.commands.gpt.utils import user_has_api_key
 from apps.commands.help_text import HelpTextArgument
@@ -75,7 +75,7 @@ class GPTKeyMixin(GPTCommandProtocol):
             api_key=api_key,
             log_filter=self.event.log_filter,
         )
-        if not gpt_api.check_key():
+        if not gpt_api.check_key(self.get_default_model(CompletionsModel)):
             raise PWarning("Невалидный ключ")
         profile_gpt_settings.set_key(api_key)
         profile_gpt_settings.save()

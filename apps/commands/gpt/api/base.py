@@ -31,7 +31,7 @@ class GPTAPI(API, ABC):
         """
 
     @abstractmethod
-    def check_key(self) -> bool:
+    def check_key(self, model: CompletionsModel) -> bool:
         pass
 
 

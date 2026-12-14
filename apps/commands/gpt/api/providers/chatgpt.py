@@ -41,8 +41,8 @@ class ChatGPTAPI(
 
     base_url = "https://api.openai.com/v1"
 
-    def check_key(self) -> bool:
-        return self._check_key("gpt-5-nano", self.headers)
+    def check_key(self, model: CompletionsModel) -> bool:
+        return self._check_key(model.name, self.headers)
 
     # ---------- completions ---------- #
 

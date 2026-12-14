@@ -30,7 +30,7 @@ class HermesAPI(GPTAPI, CompletionsAPIMixin):
     def completions_url(self) -> str:
         return f"{self.base_url}/chat/completions"
 
-    def check_key(self) -> bool:
+    def check_key(self, model: CompletionsModel) -> bool:
         return bool(self.api_key)
 
     def completions(

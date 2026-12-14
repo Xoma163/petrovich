@@ -39,7 +39,7 @@ class QwenAPI(
                 continue
         raise PWarning("На данный момент нет работающих моделей")
 
-    def check_key(self) -> bool:
+    def check_key(self, model: CompletionsModel) -> bool:
         return True
 
     # ---------- completions ---------- #
