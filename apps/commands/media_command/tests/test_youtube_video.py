@@ -530,6 +530,53 @@ class YoutubeVideoTests(SimpleTestCase):
 
         self.assertEqual(params["js_runtimes"], {"deno": {"path": "C:\\app\\.venv\\Scripts\\deno.exe"}})
 
+    @patch("yt_dlp.YoutubeDL")
+    def test_get_video_info_retries_unavailable_format_within_existing_attempt_limit(self, ydl):
+        service = YoutubeVideo()
+        info = self._get_video_info_with_formats([
+            {
+                "format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a",
+                "dynamic_range": "SDR", "width": 640, "height": 360, "url": "https://example.com/video.mp4",
+            },
+        ])
+        extract = ydl.return_value.__enter__.return_value.extract_info
+        extract.side_effect = [
+            yt_dlp.utils.DownloadError("ERROR: [youtube] video-id: Requested format is not available."),
+            info,
+            info,
+        ]
+
+        data = service.get_video_info("https://www.youtube.com/shorts/video-id")
+
+        self.assertEqual(extract.call_count, 3)
+        self.assertEqual(data.extra_data["video_format_id"], "18")
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_get_video_info_preserves_last_unavailable_format_error(self, ydl):
+        errors = [yt_dlp.utils.DownloadError("Requested format is not available.") for _ in range(3)]
+        extract = ydl.return_value.__enter__.return_value.extract_info
+        extract.side_effect = errors
+
+        with self.assertRaises(PWarning) as raised:
+            YoutubeVideo().get_video_info("https://www.youtube.com/shorts/video-id")
+
+        self.assertEqual(extract.call_count, 3)
+        self.assertIs(raised.exception.__cause__, errors[-1])
+        self.assertEqual(raised.exception.msg, "Не удалось получить доступный формат видео. Попробуйте позже")
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_get_video_info_does_not_retry_other_extraction_errors(self, ydl):
+        extract = ydl.return_value.__enter__.return_value.extract_info
+        for message in ("HTTP Error 403: Forbidden", "HTTP Error 404: Not Found", "Private video"):
+            with self.subTest(message=message):
+                extract.reset_mock()
+                extract.side_effect = yt_dlp.utils.DownloadError(message)
+
+                with self.assertRaises(PWarning):
+                    YoutubeVideo().get_video_info("https://www.youtube.com/shorts/video-id")
+
+                extract.assert_called_once()
+
     def test_get_video_info_retries_incomplete_format_response(self):
         service = YoutubeVideo()
         incomplete_info = self._get_video_info_with_formats(

@@ -41,13 +41,20 @@ class YoutubeVideo:
     ) -> VideoData:
         audio_language = self._normalize_audio_language(audio_language)
         for attempt in range(self.VIDEO_INFO_EXTRACTION_ATTEMPTS):
-            video_info = self._get_video_info(url)
+            last_attempt = attempt == self.VIDEO_INFO_EXTRACTION_ATTEMPTS - 1
+            try:
+                video_info = self._get_video_info(url)
+            except PWarning as error:
+                if last_attempt or not self._is_unavailable_format(error, include_http_errors=False):
+                    raise
+                continue
+
             try:
                 video, audio, filesize_mb = self._get_video_download_urls(
                     video_info,
                     high_res,
                     _timedelta,
-                    allow_progressive=attempt == self.VIDEO_INFO_EXTRACTION_ATTEMPTS - 1,
+                    allow_progressive=last_attempt,
                     audio_language=audio_language,
                 )
                 break
@@ -193,12 +200,14 @@ class YoutubeVideo:
     # VIDEO DOWNLOAD HELPERS
 
     @staticmethod
-    def _is_unavailable_format(error: PWarning) -> bool:
+    def _is_unavailable_format(error: PWarning, *, include_http_errors: bool = True) -> bool:
         cause = error.__cause__
         if not isinstance(cause, yt_dlp.utils.DownloadError):
             return False
         message = cause.msg.lower()
-        return any(text in message for text in ("http error 403", "http error 404", "requested format is not available"))
+        if "requested format is not available" in message:
+            return True
+        return include_http_errors and ("http error 403" in message or "http error 404" in message)
 
     @classmethod
     def _get_fallback_video_format_ids(cls, info: dict, selected: dict) -> list[str]:

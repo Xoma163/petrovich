@@ -644,10 +644,13 @@ manifest layouts and treats missing audio as a normal silent-video case, using e
 An Instagram gate without a specific age signal is described as a viewing restriction, not an age restriction.
 These changes do not alter retries, permissions, or lazy attachment downloads outside the content-fetch stage.
 Boosty cookie guidance warns that credentials may be logged and must not be sent in group chats.
-YouTube can intermittently return only a progressive MP4 and no separate audio-only formats. The parser retries
-metadata extraction three times for the preferred split video/audio formats, then falls back to the progressive MP4
+YouTube can intermittently return only a progressive MP4 and no separate audio-only formats. The parser makes up to
+three metadata requests for the preferred split video/audio formats, then falls back to the progressive MP4
 instead of rejecting a playable video with `Не получилось найти аудиодорожку`. The download format selector also
 includes a progressive MP4 fallback because yt-dlp performs a fresh extraction when the actual download starts.
+If yt-dlp reports `Requested format is not available` during metadata extraction, the parser retries within
+the same three attempts total, preserving the last error on exhaustion. HTTP 403/404 alone do not trigger
+metadata retries; they can trigger a different format only during the actual download.
 At a chosen resolution, YouTube prefers a direct HTTPS video stream over an HLS (`m3u8_native`) variant if both are
 available. Some Shorts advertise an HLS manifest that returns 404 even though the corresponding HTTPS stream works;
 keep HLS when there is no direct stream of the same dimensions. If the selected format fails with HTTP 403/404 or
