@@ -9,7 +9,7 @@ from apps.commands.media_command.service import MediaKeys, MediaServiceResponse
 from apps.commands.media_command.services.youtube_video import YoutubeVideoService
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.connectors.parsers.media_command.youtube.video import YoutubeVideo
-from apps.shared.exceptions import PWarning
+from apps.shared.exceptions import PSkip, PWarning
 from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
 
 
@@ -676,6 +676,37 @@ class YoutubeVideoTests(SimpleTestCase):
                 "merge_output_format": "mp4",
             },
         )
+
+
+class YoutubeVideoAutoDownloadTests(SimpleTestCase):
+    @patch("apps.shared.decorators.time.sleep")
+    def test_long_video_skip_does_not_retry_metadata(self, sleep):
+        event = SimpleNamespace(log_filter={}, is_from_chat=True)
+        service = YoutubeVideoService(Mock(), event, MediaKeys([], []), has_command_name=False)
+        service.service.get_video_info = Mock(return_value=VideoData(duration=121, is_short_video=False))
+
+        with self.assertRaises(PSkip):
+            service.get_content_by_url("https://youtu.be/example")
+
+        service.service.get_video_info.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
+    def test_explicit_force_shorts_and_two_minute_videos_still_download(self, _):
+        event = SimpleNamespace(log_filter={}, is_from_chat=True, peer_id=1, message_thread_id=None)
+        for explicit, keys, short, duration in (
+            (True, [], False, 121),
+            (False, ["force"], False, 121),
+            (False, [], True, 121),
+            (False, [], False, 120),
+        ):
+            with self.subTest(explicit=explicit, keys=keys, short=short, duration=duration):
+                service = YoutubeVideoService(Mock(), event, MediaKeys(keys, []), has_command_name=explicit)
+                data = VideoData(duration=duration, is_short_video=short)
+                service.service.get_video_info = Mock(return_value=data)
+                service._get_content_by_url = Mock()
+                service.get_content_by_url("https://youtu.be/example")
+                service._get_content_by_url.assert_called_once_with(data, "https://youtu.be/example")
 
 
 class YoutubeVideoLanguageOptionTests(SimpleTestCase):

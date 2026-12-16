@@ -4,7 +4,7 @@ from apps.commands.media_command.service import MediaService, MediaServiceRespon
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.connectors.parsers.media_command.youtube.video import YoutubeVideo
 from apps.shared.decorators import retry
-from apps.shared.exceptions import PSkipContinue, PWarning
+from apps.shared.exceptions import PSkip, PWarning
 
 
 class YoutubeVideoService(MediaService):
@@ -13,7 +13,7 @@ class YoutubeVideoService(MediaService):
 
         self.service = YoutubeVideo(log_filter=self.event.log_filter)
 
-    @retry(3, Exception, sleep_time=2, except_exceptions=(PWarning,))
+    @retry(3, Exception, sleep_time=2, except_exceptions=(PWarning, PSkip))
     def get_content_by_url(self, url: str) -> MediaServiceResponse:
         audio_language = None
         if self.media_keys.language_ru:
@@ -35,7 +35,7 @@ class YoutubeVideoService(MediaService):
             and not self.has_command_name
             and not video_data.is_short_video
         ):
-            raise PSkipContinue()
+            raise PSkip()
 
         with ChatActionSender(self.bot, ChatActionEnum.UPLOAD_VIDEO, self.event.peer_id, self.event.message_thread_id):
             return self._get_content_by_url(video_data, url)

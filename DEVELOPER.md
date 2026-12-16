@@ -620,6 +620,8 @@ runtime for some otherwise public videos. The YouTube parser first checks `PATH`
 `deno` executable beside the active virtualenv Python so systemd services do not depend on a global Deno install.
 The project uses `yt-dlp` 2026.11.23 or newer for current YouTube player compatibility. YouTube may still
 temporarily reject unauthenticated extraction with a bot check, as seen for the link in issue #1123.
+In group chats, automatic YouTube handling skips non-Shorts longer than 120 seconds unless forced.
+This `PSkip` must not retry the service call or repeat metadata extraction. Explicit `/медиа` is unaffected.
 Custom Telegram attachment thumbnails are optional: if the source is unreachable (including HTTP 404) or
 Pillow cannot decode the image, send the attachment without a custom thumbnail. YouTube can advertise a
 `maxresdefault.jpg` thumbnail that returns 404 even when the video downloads successfully.
