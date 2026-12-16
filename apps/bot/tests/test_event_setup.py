@@ -1,14 +1,65 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase
 
+from apps.bot.consts import RoleEnum
 from apps.bot.core.bot.telegram.tg_bot import TgBot
 from apps.bot.core.event.telegram.tg_event import TgEvent
 from apps.bot.core.messages.attachments.audio import AudioAttachment
 from apps.bot.core.messages.attachments.document import DocumentAttachment
 from apps.bot.core.messages.attachments.photo import PhotoAttachment
+from apps.commands.media_command.commands.media_command import Media
 from apps.commands.other.commands.moderator.logs import Logs
+from apps.commands.other.commands.service.check_trusted_role import CheckTrustedRole
+
+
+class MediaAccessTestCase(SimpleTestCase):
+    def setUp(self):
+        self.bot = TgBot()
+        self.bot.logger = Mock()
+        self.bot.send_response_message = Mock()
+        registry = SimpleNamespace(
+            registry_commands=[CheckTrustedRole(), Media()],
+            registry_accept_extra_commands=[Media()],
+        )
+        self.enterContext(patch.dict("sys.modules", {"apps.commands.registry": registry}))
+
+    @staticmethod
+    def make_event(trusted, prefix=""):
+        message = {
+            "message_id": 10,
+            "from": {"id": 123, "is_bot": False, "first_name": "User"},
+            "chat": {"id": -456, "type": "group"},
+            "text": f"{prefix}https://youtu.be/example",
+        }
+        event = TgEvent({"message": message}, use_db=False)
+        event.sender = Mock()
+        event.sender.check_role.side_effect = lambda role: role == RoleEnum.USER or (trusted and role == RoleEnum.TRUSTED)
+        return event
+
+    @patch.object(Media, "start", return_value=None)
+    def test_untrusted_link_is_silently_ignored(self, start):
+        event = self.make_event(trusted=False)
+        result = self.bot.handle_event(event)
+
+        self.assertIsNone(result)
+        start.assert_not_called()
+        self.bot.send_response_message.assert_not_called()
+
+    @patch.object(Media, "start", return_value=None)
+    def test_trusted_link_starts_media(self, start):
+        self.bot.handle_event(self.make_event(trusted=True), send=False)
+        start.assert_called_once()
+
+    @patch.object(Media, "start", return_value=None)
+    def test_explicit_media_still_offers_access_request(self, start):
+        event = self.make_event(trusted=False, prefix="/медиа ")
+        response = self.bot.handle_event(event, send=False)
+
+        start.assert_not_called()
+        self.assertIn("Обратитесь за доступом", response.messages[0].text)
+        self.assertTrue(response.messages[0].keyboard)
 
 
 class TgEventDocumentTestCase(SimpleTestCase):

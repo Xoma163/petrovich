@@ -154,6 +154,9 @@ class Bot:
         from apps.commands.registry import registry_commands
 
         if event.command:
+            # Автоматические команды не проходят через CheckTrustedRole в реестре.
+            if not event.sender or not event.sender.check_role(RoleEnum.TRUSTED):
+                raise PSkip()
             return event.command().check_and_start(self, event)
         for command in registry_commands:
             if command.accept(event):

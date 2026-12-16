@@ -266,6 +266,10 @@ Examples:
 - media links can trigger media processing automatically
 - voice recognition/media features may react to attachments or message shape
 
+`Bot.route()` checks `TRUSTED` before dispatching an automatically selected `event.command` because this
+path skips the normal command registry. Missing or untrusted senders are ignored without a chat reply.
+Explicit commands still go through `CheckTrustedRole` and its access-request button.
+
 ## 4. Command abstraction
 
 All user-facing features are implemented as command classes derived from `Command` or `AcceptExtraCommand`.
