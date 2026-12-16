@@ -636,10 +636,10 @@ Selenium, and urllib3 transport failures into user-facing warnings. HTTP 401/403
 Existing application warnings and programming errors pass through unchanged; exception causes are preserved.
 VK, Instagram, TikTok, Pinterest, Reddit, X/Twitter, Boosty, and Yandex Music use clearer parser messages.
 User-facing media messages use formal Russian address (Вы): `Попробуйте`, `Проверьте`, `Пришлите`.
-Boosty, Coub, Pinterest, and Suno explicitly validate the HTML metadata they consume. Missing required
+Boosty, Coub, and Pinterest explicitly validate the HTML metadata they consume. Missing required
 media metadata produces a user-facing warning rather than an attribute/key error; malformed embedded
-JSON is also mapped to a warning where it is parsed. Pinterest can return a video without a title;
-Suno can return audio without a title or cover image. Reddit DASH audio parsing keeps its two supported
+JSON is also mapped to a warning where it is parsed. Pinterest can return a video without a title.
+Reddit DASH audio parsing keeps its two supported
 manifest layouts and treats missing audio as a normal silent-video case, using explicit element checks.
 An Instagram gate without a specific age signal is described as a viewing restriction, not an age restriction.
 These changes do not alter retries, permissions, or lazy attachment downloads outside the content-fetch stage.
@@ -687,7 +687,6 @@ Supported service families discovered in code include:
 - Pinterest
 - Coub
 - Twitch Clips
-- Suno AI
 - Boosty
 
 Boosty post pages and subsequent OK CDN video downloads must use the same project-wide User-Agent: Boosty signs

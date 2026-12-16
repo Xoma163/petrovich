@@ -9,7 +9,6 @@ from apps.commands.media_command.services.coub import CoubService
 from apps.connectors.parsers.media_command.boosty import Boosty
 from apps.connectors.parsers.media_command.pinterest import Pinterest, PinterestDataItem
 from apps.connectors.parsers.media_command.reddit import Reddit
-from apps.connectors.parsers.media_command.sunoai import SunoAI
 from apps.shared.exceptions import PWarning
 
 
@@ -115,38 +114,3 @@ class ParserMetadataTests(SimpleTestCase):
         ):
             with self.subTest(html=html), self.assertRaises(PWarning):
                 Pinterest._get_video(BeautifulSoup(html, "html.parser"))
-
-    def test_suno_missing_audio_produces_warning(self):
-        for html in ("<html>Login required</html>", '<meta property="og:audio">'):
-            with self.subTest(html=html), patch(
-                "apps.connectors.parsers.media_command.sunoai.requests.post",
-                return_value=Mock(content=html.encode(), text=html),
-            ), self.assertRaises(PWarning):
-                SunoAI.get_info("https://suno.com/song/example")
-
-    def test_suno_optional_metadata_can_be_absent(self):
-        html = '<meta property="og:audio" content="https://example.com/song.mp3">'
-        with patch(
-            "apps.connectors.parsers.media_command.sunoai.requests.post",
-            return_value=Mock(content=html.encode(), text=html),
-        ):
-            item = SunoAI.get_info("https://suno.com/song/example")
-        self.assertEqual(item.download_url, "https://example.com/song.mp3")
-        self.assertEqual(item.title, "Аудио из Suno")
-        self.assertIsNone(item.thumbnail_url)
-
-    def test_suno_valid_metadata_keeps_title_image_and_author(self):
-        html = (
-            '<meta property="og:title" content="Song | Suno">'
-            '<meta property="og:audio" content="https://example.com/song.mp3">'
-            '<meta property="og:image" content="https://example.com/image.jpg">'
-            r'"display_name\":\"Artist\"'
-        )
-        with patch(
-            "apps.connectors.parsers.media_command.sunoai.requests.post",
-            return_value=Mock(content=html.encode(), text=html),
-        ):
-            item = SunoAI.get_info("https://suno.com/song/example")
-        self.assertEqual(item.title, "Song")
-        self.assertEqual(item.thumbnail_url, "https://example.com/image.jpg")
-        self.assertEqual(item.artists, "Artist")

@@ -17,7 +17,6 @@ from apps.commands.media_command.services.coub import CoubService
 from apps.commands.media_command.services.instagram import InstagramService
 from apps.commands.media_command.services.pinterest import PinterestService
 from apps.commands.media_command.services.reddit import RedditService
-from apps.commands.media_command.services.suno_ai import SunoAIService
 from apps.commands.media_command.services.tiktok import TikTokService
 from apps.commands.media_command.services.twitch_clips import TwitchClipsService
 from apps.commands.media_command.services.twitter import TwitterService
@@ -103,7 +102,7 @@ class Media(AcceptExtraCommand):
         ],
         extra_text=(
             "Поддерживаемые соцсети: Youtube Video/Youtube Music/Reddit/TikTok/Instagram/Twitter/"
-            "Yandex Music/Pinterest/Coub/VK Video/TwitchClips/Suno AI/Boosty\n"
+            "Yandex Music/Pinterest/Coub/VK Video/TwitchClips/Boosty\n"
             "\n"
             "Некоторые сервисы доступны только доверенным пользователям: Yandex Music\n"
             "По умолчанию видео для Youtube/VK Video/Boosty качается в качестве до 1080p\n"
@@ -131,7 +130,6 @@ class Media(AcceptExtraCommand):
         PinterestService,
         CoubService,
         TwitchClipsService,
-        SunoAIService,
         BoostyService,
     ]
 
