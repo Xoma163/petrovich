@@ -6,12 +6,17 @@ from django.test import SimpleTestCase
 from selenium.common import TimeoutException
 from urllib3.exceptions import ReadTimeoutError
 
+from apps.bot.consts import PlatformEnum
+from apps.bot.core.event.event import Event
+from apps.bot.core.messages.attachments.link import LinkAttachment
+from apps.commands.media_command.commands.media_command import Media
+from apps.commands.media_command.service import MediaKeys
 from apps.connectors.parsers.media_command.instagram import InstagramParser
 from apps.connectors.parsers.media_command.tiktok import TikTok
 from apps.commands.media_command.services.tiktok import TikTokService
 from apps.connectors.parsers.media_command.vk_video import VKVideo
 from apps.connectors.parsers.media_command.youtube.video import YoutubeVideo
-from apps.shared.exceptions import PWarning
+from apps.shared.exceptions import PSkip, PWarning
 from apps.shared.utils.media_errors import media_request_errors
 
 
@@ -87,6 +92,40 @@ class MediaErrorTests(SimpleTestCase):
                 self.assertEqual(result.msg, message)
                 self.assertNotIn("«", result.msg)
                 self.assertNotIn("»", result.msg)
+
+    def test_media_reply_to_tiktok_photo_reports_unsupported_slides(self):
+        link = LinkAttachment()
+        link.url = "https://www.tiktok.com/@user/photo/123"
+        event = Event(use_db=False)
+        event.platform = PlatformEnum.TG
+        event.sender = Mock()
+        event.set_message("/медиа")
+        event.fwd = [SimpleNamespace(attachments=[link])]
+
+        command = Media()
+        self.assertTrue(command.accept(event))
+        with self.assertRaises(PWarning) as caught:
+            command.check_and_start(Mock(), event)
+
+        self.assertIn("слайдами", caught.exception.msg)
+
+    def test_tiktok_ignores_implicit_non_video_links(self):
+        service = TikTokService(Mock(), Mock(), MediaKeys([], []), has_command_name=False)
+        for path in ("@user/photo/123", "@user", ""):
+            with self.subTest(path=path), self.assertRaises(PSkip):
+                service.check_valid_url(f"https://www.tiktok.com/{path}")
+
+    def test_tiktok_accepts_video_and_short_links(self):
+        service = TikTokService(Mock(), Mock(), MediaKeys([], []), has_command_name=True)
+        service.check_valid_url("https://www.tiktok.com/@user/video/123")
+        service.check_valid_url("https://vm.tiktok.com/example/")
+
+    def test_explicit_tiktok_profile_or_homepage_requests_video_link(self):
+        service = TikTokService(Mock(), Mock(), MediaKeys([], []), has_command_name=True)
+        for path in ("@user", ""):
+            with self.subTest(path=path), self.assertRaises(PWarning) as caught:
+                service.check_valid_url(f"https://www.tiktok.com/{path}")
+            self.assertIn("ссылку на видео", caught.exception.msg)
 
     def test_tiktok_timeout_does_not_claim_content_restriction(self):
         error = TimeoutException()

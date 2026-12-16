@@ -579,6 +579,9 @@ responses from being uploaded as tiny, unplayable MP4 files. The existing attach
 these HTTP errors; TikTok downloads occur inside the media command's transport-error mapping scope.
 TikTok also rejects empty downloads and HTML returned with a successful HTTP status before uploading or caching
 the attachment; the user receives a retry-later warning instead of an invalid video file.
+Explicit `/медиа` requests, including replies, report unsupported TikTok `/@user/photo/ID` slideshows
+and ask for a video link on profile or homepage URLs. Ignore these links during automatic detection.
+Do not raise `PSkipContinue` for explicit requests: it makes the router report an unknown command.
 For intermittent TikTok CDN HTTP 403 responses, `TikTokService` first retries the same URL
 without `tt_chain_token`, then reopens the post for fresh video URL, cookies, and headers
 if that also gets 403 (up to three complete page/download attempts). On 2026-11-19, controlled

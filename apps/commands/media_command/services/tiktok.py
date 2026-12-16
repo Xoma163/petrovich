@@ -7,7 +7,7 @@ from apps.bot.core.chat_actions import ChatActionEnum
 from apps.commands.media_command.service import MediaServiceResponse, MediaService
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.connectors.parsers.media_command.tiktok import TikTok
-from apps.shared.exceptions import PSkipContinue, PWarning
+from apps.shared.exceptions import PSkip, PWarning
 
 
 class TikTokService(MediaService):
@@ -64,12 +64,18 @@ class TikTokService(MediaService):
             return MediaServiceResponse(text=None, attachments=[va], video_title="")
 
     def check_valid_url(self, url: str) -> None:
-        path = urlparse(url).path
-        if "video/" in path:
+        path = urlparse(url).path.strip("/")
+        if path and not path.startswith("@"):
             return
 
-        if urlparse(url).path.strip("/")[0] == "@":
-            raise PSkipContinue()
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[1] == "video":
+            return
+        if not self.has_command_name:
+            raise PSkip()
+        if len(parts) >= 3 and parts[1] == "photo":
+            raise PWarning("Публикации TikTok со слайдами пока не поддерживаются. Пришлите ссылку на видео")
+        raise PWarning("Пришлите ссылку на видео TikTok")
 
     @classmethod
     def urls(cls) -> list[str]:
