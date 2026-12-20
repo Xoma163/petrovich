@@ -11,7 +11,7 @@ class TwitterService(MediaService):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        self.service = Twitter(log_filter=self.event.log_filter)
+        self.service = Twitter()
 
     @retry(3, Exception, sleep_time=2, except_exceptions=(PWarning,))
     def get_content_by_url(self, url: str) -> MediaServiceResponse:

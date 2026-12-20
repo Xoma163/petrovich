@@ -1,12 +1,10 @@
-import math
 import re
-import string
 from urllib.parse import urlparse
 
-import requests
+import yt_dlp
 
-from apps.connectors.api.handler import API
 from apps.shared.exceptions import PWarning
+from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
 
 
 class TwitterAPIResponseItem:
@@ -29,87 +27,79 @@ class TwitterAPIResponse:
         self.items.append(item)
 
 
-class Twitter(API):
-    URL_TWEET_INFO = "https://cdn.syndication.twimg.com/tweet-result"
-
-    def get_post_data(self, url) -> TwitterAPIResponse:
-        tweet_id = urlparse(url).path.strip("/").split("/")[-1]
-        token = self._get_token(tweet_id)
+class Twitter:
+    def get_post_data(self, url: str) -> TwitterAPIResponse:
+        match = re.search(
+            r"/(?:status(?:es)?|i/videos(?:/tweet)?|i/cards/tfw/v1)/([0-9]{1,20})(?:/|$)",
+            urlparse(url).path,
+        )
+        if not match:
+            raise PWarning("Пришлите ссылку на публикацию X/Twitter")
+        tweet_id = match.group(1)
         try:
-            post_data = self.requests.get(
-                self.URL_TWEET_INFO,
-                params={"id": tweet_id, "token": token},
-                timeout=20,
-            ).json()
-        except requests.RequestException as exc:
+            post_data = self._get_status(tweet_id)
+        except yt_dlp.utils.YoutubeDLError as exc:
             raise PWarning("Не удалось получить данные X/Twitter. Попробуйте позже") from exc
 
-        if not post_data:
-            raise PWarning("Не удалось получить данные публикации X/Twitter. Проверьте ссылку или заведите ишу")
+        if not isinstance(post_data, dict) or post_data.get("id_str") != tweet_id:
+            raise PWarning(
+                "Не удалось получить публикацию X/Twitter. Проверьте, открывается ли она без входа в аккаунт"
+            )
 
         return self._get_text_and_attachments(post_data)
 
-    def _get_text_and_attachments(self, post_data: dict) -> TwitterAPIResponse:
-        finish_text_pos = self._get_finish_text_pos(post_data)
+    @staticmethod
+    def _get_status(tweet_id: str) -> dict:
+        # extract_info() drops photos, flattens line breaks and can follow links in text-only posts.
+        params = YtDlpVideoDownloader._prepare_ydl_params({"socket_timeout": 20, "cachedir": False})
+        with yt_dlp.YoutubeDL(params) as ydl:
+            extractor = ydl.get_info_extractor("Twitter")
+            extractor.initialize()
+            return extractor._extract_status(tweet_id)
 
-        text = post_data["text"]
-        if finish_text_pos:
-            text = post_data["text"][:finish_text_pos]
+    def _get_text_and_attachments(self, post_data: dict) -> TwitterAPIResponse:
+        text = post_data.get("full_text", post_data.get("text"))
+        if not isinstance(text, str):
+            raise PWarning("Не удалось прочитать публикацию X/Twitter. Попробуйте позже")
 
         response = TwitterAPIResponse()
-        response.caption = text
+        response.caption = text[: self._get_finish_text_pos(post_data)]
 
-        media_data = post_data.get("mediaDetails")
+        if "full_text" in post_data:
+            media_data = (post_data.get("extended_entities") or {}).get("media")
+        else:
+            # The syndication fallback can include quoted media in extended_entities.
+            media_data = post_data.get("mediaDetails")
 
-        if not media_data:
-            return response
-
-        for entity in media_data:
-            if entity["type"] == "video":
-                video = self._get_video(entity["video_info"]["variants"])
+        for entity in media_data or []:
+            if entity.get("type") in ("video", "animated_gif"):
+                video = self._get_video((entity.get("video_info") or {}).get("variants") or [])
                 response.add_item(TwitterAPIResponseItem(TwitterAPIResponseItem.CONTENT_TYPE_VIDEO, video))
-            elif entity["type"] == "photo":
-                photo = entity["media_url_https"]
+            elif entity.get("type") == "photo":
+                photo = entity.get("media_url_https")
+                if not photo:
+                    raise PWarning("Не удалось получить ссылку на фото X/Twitter")
                 response.add_item(TwitterAPIResponseItem(TwitterAPIResponseItem.CONTENT_TYPE_IMAGE, photo))
+
+        if not response.caption.strip() and not response.items:
+            raise PWarning("Не удалось получить текст или медиа публикации X/Twitter")
         return response
 
     @staticmethod
     def _get_finish_text_pos(post_data: dict) -> int | None:
-        try:
-            return post_data["entities"]["media_command"][0]["indices"][0]
-        except KeyError, IndexError:
-            pass
-
-        try:
-            return post_data["display_text_range"][1]
-        except KeyError, IndexError:
-            pass
-
+        text_range = post_data.get("display_text_range")
+        if isinstance(text_range, list) and len(text_range) == 2 and isinstance(text_range[1], int):
+            return text_range[1]
         return None
 
     @staticmethod
     def _get_video(video_info: list) -> str:
-        videos = filter(lambda x: x.get("bitrate") is not None and x["content_type"] == "video/mp4", video_info)
-        best_video = sorted(videos, key=lambda x: x["bitrate"], reverse=True)[0]["url"]
-        return best_video
-
-    def _get_token(self, _id):
-        number = float(_id) / 1e15
-        multiplied = number * math.pi
-        base36 = self._to_base36(multiplied)
-        result = re.sub(r"(0+|\.)", "", base36)
-        return result
-
-    @staticmethod
-    def _to_base36(num):
-        num = abs(int(num))
-        if num == 0:
-            return "0"
-        result = ""
-        chars = string.digits + string.ascii_lowercase
-        while num:
-            num, rem = divmod(num, 36)
-            result = chars[rem] + result
-
-        sign = "-" if num < 0 else ""
-        return sign + result
+        videos = (
+            variant
+            for variant in video_info
+            if variant.get("content_type") == "video/mp4" and variant.get("url") and variant.get("bitrate") is not None
+        )
+        best_video = max(videos, key=lambda x: x["bitrate"], default=None)
+        if not best_video:
+            raise PWarning("Не удалось найти видео X/Twitter в формате MP4")
+        return best_video["url"]
