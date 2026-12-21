@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import yt_dlp
 from django.test import SimpleTestCase
 
+from apps.bot.core.chat_actions import ChatActionEnum
 from apps.bot.core.messages.message import Message
 from apps.commands.media_command.service import MediaKeys, MediaServiceResponse
 from apps.commands.media_command.services.youtube_video import YoutubeVideoService
@@ -679,8 +680,29 @@ class YoutubeVideoTests(SimpleTestCase):
 
 
 class YoutubeVideoAutoDownloadTests(SimpleTestCase):
+    @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
+    def test_shorts_indicator_covers_cache_wait_even_when_another_chat_downloads(self, sender):
+        event = SimpleNamespace(log_filter={}, is_from_chat=True, peer_id=-17, message_thread_id=42)
+        service = YoutubeVideoService(Mock(), event, MediaKeys([], []), has_command_name=False)
+        cached = MediaServiceResponse(text="cached")
+        action = sender.return_value
+        steps = []
+        action.__enter__.side_effect = lambda: steps.append("start")
+        action.__exit__.side_effect = lambda *args: steps.append("stop")
+
+        def wait_for_video(key, download):
+            steps.append("wait")
+            return cached
+
+        with patch.object(service, "_get_cached_video", side_effect=wait_for_video):
+            result = service.get_content_by_url("https://www.youtube.com/shorts/abc123XYZ_-")
+        self.assertIs(result, cached)
+        self.assertEqual(steps, ["start", "wait", "stop"])
+        sender.assert_called_once_with(service.bot, ChatActionEnum.UPLOAD_VIDEO, -17, 42)
+
+    @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
     @patch("apps.shared.decorators.time.sleep")
-    def test_long_video_skip_does_not_retry_metadata(self, sleep):
+    def test_long_video_skip_does_not_retry_metadata(self, sleep, sender):
         event = SimpleNamespace(log_filter={}, is_from_chat=True)
         service = YoutubeVideoService(Mock(), event, MediaKeys([], []), has_command_name=False)
         service.service.get_video_info = Mock(return_value=VideoData(duration=121, is_short_video=False))
@@ -690,6 +712,7 @@ class YoutubeVideoAutoDownloadTests(SimpleTestCase):
 
         service.service.get_video_info.assert_called_once()
         sleep.assert_not_called()
+        sender.assert_not_called()
 
     @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
     def test_explicit_force_shorts_and_two_minute_videos_still_download(self, _):

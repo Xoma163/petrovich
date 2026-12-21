@@ -1,4 +1,5 @@
 import re
+from contextlib import nullcontext
 from urllib.parse import parse_qs, urlsplit
 
 from apps.bot.core.chat_action_sender import ChatActionSender
@@ -21,7 +22,13 @@ class YoutubeVideoService(MediaService):
 
     @retry(3, Exception, sleep_time=2, except_exceptions=(PWarning, PSkip))
     def get_content_by_url(self, url: str) -> MediaServiceResponse:
-        return self._get_video_with_cache(url, self._audio_language())
+        # Shorts can wait for another chat without ever entering _download().
+        # Regular links must stay silent until the group duration check passes.
+        with self._video_action() if urlsplit(url).path.startswith("/shorts/") else nullcontext():
+            return self._get_video_with_cache(url, self._audio_language())
+
+    def _video_action(self) -> ChatActionSender:
+        return ChatActionSender(self.bot, ChatActionEnum.UPLOAD_VIDEO, self.event.peer_id, self.event.message_thread_id)
 
     def _audio_language(self) -> str | None:
         if self.media_keys.language_ru:
@@ -70,7 +77,7 @@ class YoutubeVideoService(MediaService):
         ):
             raise PSkip()
 
-        with ChatActionSender(self.bot, ChatActionEnum.UPLOAD_VIDEO, self.event.peer_id, self.event.message_thread_id):
+        with self._video_action():
             result = self._get_content_by_url(video_data, url)
             result.cacheable = self._can_cache_short(video_data, url)
             return result
