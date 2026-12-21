@@ -203,6 +203,12 @@ Relevant files:
 `TgBot.parse()` then starts a new thread and calls `handle_event()`.
 That worker explicitly closes Django DB connections before reuse and again when the thread exits; if you add more ad-hoc bot threads that touch ORM state, preserve the same cleanup pattern or PostgreSQL connection slots can be exhausted.
 
+`ChatActionSender` acquires a non-blocking Redis lease per chat, independent of media download locks.
+Only the owner starts the refresh thread and releases the lease. Nested attachment helpers and
+disabled senders must not clear an outer sender's indicator. The worker refreshes every 4 seconds;
+its 15-second lease expires if the process dies. Use a fresh lock per acquisition and share its
+token only with that worker (`thread_local=False`).
+
 For local debugging without exposing a webhook, `python manage.py poll_tg` runs Telegram `getUpdates` polling through the same `TgBot.parse()` path. Use `--drop-webhook` when Telegram still has a webhook configured; add `--drop-pending-updates` only when old queued updates should be discarded.
 
 ### GitHub ingress

@@ -1,12 +1,24 @@
+import logging
 import threading
-import time
+from typing import cast
 
 from django.core.cache import cache
+from django_redis.cache import RedisCache
+from django_redis.exceptions import ConnectionInterrupted
+from redis.exceptions import LockError, RedisError
+from redis.lock import Lock
 
 from apps.bot.core.chat_actions import ChatActionEnum
 
 
+logger = logging.getLogger("bot")
+REDIS_ERRORS = (RedisError, ConnectionInterrupted, OSError)
+
+
 class ChatActionSender:
+    REFRESH_SECONDS = 4
+    LEASE_SECONDS = 15
+
     def __init__(
         self, bot, chat_action: ChatActionEnum, peer_id, message_thread_id: int | None = None, send_chat_action=True
     ):
@@ -15,7 +27,7 @@ class ChatActionSender:
         self.peer_id = peer_id
         self.message_thread_id = message_thread_id
         self.send_chat_action: bool = send_chat_action
-        self._chat_action_flag: bool = False
+        self._owner: tuple[Lock, threading.Event] | None = None
 
     def __enter__(self):
         self.set_chat_action_thread()
@@ -24,29 +36,52 @@ class ChatActionSender:
         self.stop_chat_action_thread()
 
     def set_chat_action_thread(self):
-        if not self.send_chat_action:
+        if not self.send_chat_action or not self.peer_id or not self.chat_action or self._owner is not None:
             return
-        if not self.peer_id or not self.chat_action:
-            return
-        if self._chat_action_flag:
-            return
-        if cache.get(self.__get_key()):
+        try:
+            # Only this instance shares its token with its own refresh thread.
+            lock = cast(RedisCache, cache).lock(
+                self.__get_key(), timeout=self.LEASE_SECONDS, blocking=False, thread_local=False
+            )
+            if not lock.acquire():
+                return
+        except REDIS_ERRORS as error:
+            logger.warning("chat_action acquire_failed error=%s", type(error).__name__)
             return
 
-        cache.set(self.__get_key(), True)
-        self._chat_action_flag = True
-        threading.Thread(
-            target=self._set_chat_action_thread,
-        ).start()
+        self._owner = (lock, threading.Event())
+        try:
+            threading.Thread(target=self._set_chat_action_thread, args=self._owner).start()
+        except RuntimeError:
+            self.stop_chat_action_thread()
+            raise
 
     def stop_chat_action_thread(self):
-        self._chat_action_flag = False
-        cache.delete(self.__get_key())
+        if self._owner is None:
+            return
+        lock, stopped = self._owner
+        self._owner = None
+        stopped.set()
+        try:
+            lock.release()
+        except LockError:
+            # The lease expired. Another sender may already own this chat.
+            return
+        except REDIS_ERRORS as error:
+            logger.warning("chat_action release_failed error=%s", type(error).__name__)
 
-    def _set_chat_action_thread(self):
-        while self._chat_action_flag and cache.get(self.__get_key()):
+    def _set_chat_action_thread(self, lock: Lock, stopped: threading.Event):
+        while not stopped.is_set():
             self.bot.set_chat_action(self.peer_id, self.chat_action, self.message_thread_id)
-            time.sleep(5)
+            if stopped.wait(self.REFRESH_SECONDS):
+                return
+            try:
+                lock.reacquire()
+            except LockError:
+                return
+            except REDIS_ERRORS as error:
+                logger.warning("chat_action refresh_failed error=%s", type(error).__name__)
+                return
 
     def __get_key(self):
         return f"chat_action_{self.peer_id}"
