@@ -37,7 +37,7 @@ class TikTokService(MediaService):
             target, post_id, kind = self._resolve_post(url)
             if kind == "photo":
                 return self._get_content_by_url(target.replace("/video/", "/photo/"))
-            return self._cached_short(VideoKey("tiktok", post_id), lambda: self._get_content_by_url(target))
+            return self._get_cached_video(VideoKey("tiktok", post_id), lambda: self._get_content_by_url(target))
 
     def _resolve_post(self, url: str) -> tuple[str, str, str]:
         parts = urlsplit(url)

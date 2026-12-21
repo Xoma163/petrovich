@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
-from time import time
+from time import monotonic, time
 from typing import cast
 from uuid import uuid4
 
@@ -29,6 +29,25 @@ CACHE_ERRORS = (DatabaseError, TypeError, KeyError, ValueError, *REDIS_ERRORS)
 logger = logging.getLogger("bot")
 
 
+def log_video_cache(
+    service: str, stage: str, result: str, *, started: float | None = None, lock_name: str | None = None
+) -> None:
+    # Correlate requests and competing workers without logging chat IDs, links or Redis keys.
+    context = media_log_filter.get()
+    trace = sha256(str(context).encode()).hexdigest()[:12] if context else "-"
+    ref = sha256(lock_name.encode()).hexdigest()[:12] if lock_name else "-"
+    logger.info(
+        "video_cache service=%s result=%s stage=%s trace=%s lock=%s elapsed_ms=%s",
+        service,
+        result,
+        stage,
+        trace,
+        ref,
+        round((monotonic() - started) * 1000) if started is not None else "-",
+        stacklevel=2,
+    )
+
+
 @dataclass(frozen=True)
 class VideoKey:
     service: str
@@ -42,23 +61,33 @@ class VideoKey:
 
 
 @contextmanager
-def _redis_lock(key: VideoKey):
+def video_lock(key: VideoKey, *, stage: str = "download"):
+    started = monotonic()
+    log_video_cache(key.service, stage, "lock_wait", lock_name=key.lock_name)
     try:
         lock = cast(RedisCache, cache).lock(key.lock_name, timeout=300, blocking_timeout=30)
         if not lock.acquire():
             raise TimeoutError
     except REDIS_ERRORS as error:
-        log_media_fallback(key.service, "redis", "network", "lock_failed", stage="cache", error=error)
+        result = "lock_timeout" if isinstance(error, TimeoutError) else "lock_failed"
+        log_video_cache(key.service, stage, result, started=started, lock_name=key.lock_name)
+        fallback = "upload" if stage == "upload" else "network"
+        log_media_fallback(key.service, "redis", fallback, "lock_failed", stage="cache", error=error)
         yield None
         return
-    # Keep errors from the actual download outside the Redis exception handler.
+    # Keep errors from the actual transfer outside the Redis exception handler.
+    acquired = monotonic()
     try:
+        log_video_cache(key.service, stage, "lock_acquired", started=started, lock_name=key.lock_name)
         yield lock
     finally:
         try:
             lock.release()
         except REDIS_ERRORS as error:
+            log_video_cache(key.service, stage, "lock_release_failed", started=acquired, lock_name=key.lock_name)
             logger.warning("video_cache service=%s result=unlock_failed error=%s", key.service, type(error).__name__)
+        else:
+            log_video_cache(key.service, stage, "lock_released", started=acquired, lock_name=key.lock_name)
 
 
 def cached_download[T](
@@ -66,6 +95,8 @@ def cached_download[T](
     read: Callable[[], T | None],
     download: Callable[[], T],
     save: Callable[[T], None],
+    *,
+    stage: str = "download",
 ) -> T:
     """Only the lock owner may publish. Hits need neither a lock nor a network request to the source."""
     try:
@@ -75,19 +106,31 @@ def cached_download[T](
         # before treating it as corrupt or reporting a fallback.
         hit = None
     if hit is not None:
+        log_video_cache(key.service, stage, "cache_hit")
         return hit
-    with _redis_lock(key) as lock:
+    log_video_cache(key.service, stage, "cache_miss")
+    with video_lock(key, stage=stage) as lock:
         try:
             hit = read()
         except CACHE_ERRORS as error:
             log_media_fallback(key.service, "cache", "network", "read_failed", stage="cache", error=error)
             hit = None
         if hit is not None:
+            log_video_cache(key.service, stage, "hit_after_wait")
             return hit
-        result = download()
+        started = monotonic()
+        log_video_cache(key.service, stage, "fetch_start")
+        try:
+            result = download()
+        except Exception:
+            log_video_cache(key.service, stage, "fetch_failed", started=started)
+            raise
+        log_video_cache(key.service, stage, "fetch_done", started=started)
         try:
             if lock and lock.owned():
                 save(result)
+            else:
+                log_video_cache(key.service, stage, "write_skipped")
         except CACHE_ERRORS as error:
             logger.warning("video_cache service=%s result=write_failed error=%s", key.service, type(error).__name__)
         return result
@@ -101,7 +144,7 @@ def resolve_video_link(key: VideoKey, resolve: Callable[[], tuple[str, str, str]
         if target[2] == "video":
             cache.set(name, target, timeout=int(TTL.total_seconds()))
 
-    return cached_download(key, lambda: cache.get(name), resolve, save)
+    return cached_download(key, lambda: cache.get(name), resolve, save, stage="redirect")
 
 
 @dataclass(frozen=True)
@@ -122,7 +165,7 @@ class VideoFiles:
             raise ValueError("Corrupt cached video")
         thumbnail = path.with_suffix(".jpg")
         cover = thumbnail.read_bytes() if thumbnail.is_file() else None
-        logger.info("video_cache service=%s result=hit", self.service, extra={"log_filter": media_log_filter.get()})
+        log_video_cache(self.service, "disk", "hit")
         return content, cover
 
     def delete(self) -> None:

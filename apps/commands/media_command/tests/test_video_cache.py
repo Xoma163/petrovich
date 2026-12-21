@@ -17,9 +17,10 @@ from apps.bot.core.event.telegram.tg_event import TgEvent
 from apps.bot.core.messages.attachments.audio import AudioAttachment
 from apps.bot.core.messages.attachments.photo import PhotoAttachment
 from apps.bot.core.messages.attachments.video import VideoAttachment
+from apps.bot.core.messages.response_message import ResponseMessageItem
 from apps.commands.media_command.commands.media_command import Media
 from apps.commands.media_command.models import VideoCache
-from apps.commands.media_command.service import MediaKeys, MediaServiceResponse
+from apps.commands.media_command.service import MediaKeys, MediaService, MediaServiceResponse
 from apps.commands.media_command.services.tiktok import TikTokService
 from apps.commands.media_command.services.youtube_video import YoutubeVideoService
 from apps.connectors.parsers.media_command.data import VideoData
@@ -28,6 +29,7 @@ from apps.connectors.parsers.media_command.tiktok import TikTok
 from apps.shared.exceptions import PSkip, PWarning
 from apps.shared.management.commands.auto_delete import Command
 from apps.shared.utils.downloader import Downloader
+from apps.shared.utils.media_logging import media_log_filter
 from apps.shared.utils.video import video_cache
 from apps.shared.utils.video.video_cache import VideoFiles, VideoKey
 from apps.shared.utils.video.video_handler import VideoHandler
@@ -54,12 +56,26 @@ class ShortVideoCacheTests(TransactionTestCase):
         self.redis.get.side_effect = aliases.get
         self.redis.set.side_effect = lambda name, value, timeout: aliases.update({name: value})
         self.enterContext(patch("apps.bot.core.bot.bot.ChatActionSender"))
+        self.enterContext(patch("apps.bot.core.bot.telegram.tg_bot.ChatActionSender"))
+        self.enterContext(patch("apps.commands.media_command.service.ChatActionSender"))
         self.enterContext(patch("apps.commands.media_command.services.tiktok.ChatActionSender"))
         self.enterContext(patch("apps.commands.media_command.services.youtube_video.ChatActionSender"))
         self.event = SimpleNamespace(peer_id=1, message_thread_id=None, log_filter={}, is_from_chat=True)
         self.download = self.enterContext(patch.object(Downloader, "download_by_url", return_value=self.content))
 
-    def run_media(self, text, peer_id, trusted=True):
+    def telegram_bot(self, bot_id=123):
+        bot = TgBot()
+        bot.api_handler = Mock(token=f"{bot_id}:test-only", is_tg_server_mode=False)
+        bot.api_handler.send_video.return_value = {"ok": True, "result": {"video": {"file_id": f"video-{bot_id}"}}}
+        bot.api_handler.send_message.return_value = {"ok": True, "result": {}}
+        self.enterContext(patch.object(bot, "log_message"))
+        return bot
+
+    def send_video(self, bot, result, **kwargs):
+        message = ResponseMessageItem(attachments=result.attachments, **kwargs)
+        return MediaService.send_cached_video(bot, message, result.private_cache)
+
+    def run_media(self, text, peer_id, trusted=True, bot=None):
         message = {
             "message_id": 45,
             "from": {"id": 1, "is_bot": False, "first_name": "User"},
@@ -70,13 +86,16 @@ class ShortVideoCacheTests(TransactionTestCase):
         event.setup_event()
         event.sender = Mock()
         event.sender.check_role.return_value = trusted
-        bot = Mock(spec=TgBot, wraps=event.bot)
-        bot.send_response_message_item = Mock(return_value=Mock(success=True))
+        if bot is None:
+            bot = Mock(spec=TgBot, wraps=event.bot)
+            bot.bot_id = None
+            bot.send_response_message_item = Mock(return_value=Mock(success=True))
         bot.delete_messages = Mock()
         command = Media()
         self.assertTrue(command.accept(event) or command.accept_extra(event))
         result = command.check_and_start(bot, event)
-        bot.send_response_message_item.assert_called_once()
+        if isinstance(bot.send_response_message_item, Mock):
+            bot.send_response_message_item.assert_called_once()
         bot.delete_messages.assert_called_once_with(peer_id, 45)
         return result.messages[0]
 
@@ -155,6 +174,238 @@ class ShortVideoCacheTests(TransactionTestCase):
         self.assertEqual(final.attachments[0].content, self.content)
         extract.assert_called_once()
         self.download.assert_called_once()
+
+    def test_media_command_saves_id_from_bot_response_and_reuses_it_in_another_chat(self):
+        bot = self.telegram_bot()
+        data = VideoData(video_download_url="https://example.com/video")
+        with patch.object(TikTok, "get_post", return_value=data) as extract:
+            self.run_media(self.tiktok, 1, bot=bot)
+            self.assertEqual(VideoCache.objects.get().telegram_file_id("123"), "video-123")
+            with patch.object(VideoFiles, "read", side_effect=AssertionError("unexpected disk access")):
+                self.run_media(f"/медиа {self.tiktok} --spoiler", 2, bot=bot)
+        first, second = bot.api_handler.send_video.call_args_list
+        self.assertEqual(first.kwargs["files"]["video"].getvalue(), self.content)
+        self.assertEqual(second.kwargs["video"], "video-123")
+        self.assertIsNone(second.kwargs["files"])
+        self.assertTrue(second.kwargs["has_spoiler"])
+        self.assertEqual(second.kwargs["chat_id"], 2)
+        extract.assert_called_once()
+
+    def test_three_chats_share_one_telegram_upload_but_send_three_distinct_messages(self):
+        bot = self.telegram_bot()
+        start = Barrier(3)
+        ready = Barrier(3)
+
+        def request(index):
+            try:
+                service = TikTokService(bot, self.event, MediaKeys([], []), False)
+                start.wait(timeout=5)
+                result = service.get_content_by_url(self.tiktok)
+                # All three workers hold a generation without a file_id before the first send.
+                ready.wait(timeout=5)
+                return self.send_video(
+                    bot,
+                    result,
+                    text=f"caption {index}",
+                    peer_id=index,
+                    message_thread_id=10 + index,
+                    reply_to=20 + index,
+                    spoiler=index == 2,
+                ).success
+            finally:
+                connections.close_all()
+
+        data = VideoData(video_download_url="https://example.com/video")
+        with (
+            patch.object(TikTok, "get_post", return_value=data) as extract,
+            self.assertLogs("bot", "INFO") as logs,
+            ThreadPoolExecutor(3) as pool,
+        ):
+            self.assertEqual(list(pool.map(request, (1, 2, 3))), [True] * 3)
+        events = "\n".join(logs.output)
+        self.assertEqual(events.count("result=fetch_start stage=download"), 1)
+        self.assertEqual(events.count("result=stored stage=disk"), 1)
+        self.assertEqual(events.count("result=upload_start stage=upload"), 1)
+        self.assertEqual(events.count("result=file_id_saved stage=upload"), 1)
+        self.assertEqual(events.count("result=hit_after_wait stage=upload"), 2)
+        self.assertEqual(events.count("result=telegram_hit stage=upload"), 2)
+        self.assertEqual(events.count("result=lock_acquired"), events.count("result=lock_released"))
+        self.assertNotIn("video-123", events)
+        self.assertNotIn("media:lock:", events)
+        extract.assert_called_once()
+        self.download.assert_called_once()
+        sends = [call.kwargs for call in bot.api_handler.send_video.call_args_list]
+        self.assertCountEqual([send["chat_id"] for send in sends], [1, 2, 3])
+        self.assertCountEqual([send["video"] for send in sends], [None, "video-123", "video-123"])
+        for send in sends:
+            index = send["chat_id"]
+            self.assertEqual(send["caption"], f"caption {index}")
+            self.assertEqual(send["message_thread_id"], 10 + index)
+            self.assertEqual(send["reply_to_message_id"], 20 + index)
+            self.assertEqual(send["has_spoiler"], index == 2)
+            if send["video"]:
+                self.assertIsNone(send["files"])
+            else:
+                self.assertEqual(send["files"]["video"].getvalue(), self.content)
+        self.assertEqual(VideoCache.objects.get().telegram_file_id("123"), "video-123")
+
+    def test_cache_trace_correlates_both_locks_without_logging_identifiers(self):
+        context = {"chat_id": "private-chat", "message_id": "private-message"}
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        with media_log_filter.set(context), self.assertLogs("bot", "INFO") as logs:
+            self.send_video(bot, service.get_content_by_url(self.youtube))
+        events = [record.getMessage() for record in logs.records if record.getMessage().startswith("video_cache ")]
+        traces = {event.split("trace=")[1].split()[0] for event in events}
+        self.assertEqual(len(traces), 1)
+        self.assertRegex(traces.pop(), r"^[0-9a-f]{12}$")
+        locks = [event.split(" lock=")[1].split()[0] for event in events if "result=lock_acquired" in event]
+        self.assertEqual(len(set(locks)), 2)
+        for label in ("private-chat", "private-message", "abc123XYZ_-", "test-only", "video-123", ".mp4"):
+            self.assertNotIn(label, str(events))
+        self.assertIn("result=lock_released stage=upload", events[-1])
+
+    def test_cache_logs_timeout_and_release_after_failed_download(self):
+        key = VideoKey("tiktok", "private-video")
+        with self.assertLogs("bot", "INFO") as logs, self.assertRaises(TimeoutError):
+            video_cache.cached_download(key, lambda: None, Mock(side_effect=TimeoutError), Mock())
+        self.assertIn("result=fetch_failed", logs.output[-2])
+        self.assertIn("result=lock_released", logs.output[-1])
+        self.redis.lock.side_effect = [Mock(acquire=lambda: False)]
+        with self.assertLogs("bot", "INFO") as logs:
+            video_cache.cached_download(key, lambda: None, lambda: b"content", Mock())
+        self.assertIn("result=lock_timeout", str(logs.output))
+        self.assertNotIn("result=lock_released", str(logs.output))
+        self.assertIn("result=write_skipped", str(logs.output))
+
+    def test_telegram_hit_skips_disk_and_preserves_bytes_for_audio_and_export(self):
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        first = service.get_content_by_url(self.youtube)
+        self.send_video(bot, first, peer_id=1)
+        original = VideoCache.objects.get()
+        with patch.object(VideoFiles, "read", side_effect=AssertionError("unexpected disk access")):
+            hit = service.get_content_by_url(self.youtube)
+            self.send_video(bot, hit, peer_id=2, spoiler=True)
+            self.assertIsNone(hit.attachments[0].file_id)
+            self.assertIsNone(hit.attachments[0].content)
+            sent = bot.api_handler.send_video.call_args.kwargs
+            self.assertEqual((sent["video"], sent["files"], sent["duration"]), ("video-123", None, 98))
+        for key in ("audio", "save"):
+            result = self.youtube_service([key]).get_content_by_url(self.youtube)
+            self.assertEqual(result.attachments[0].content, self.content)
+            self.assertEqual(result.attachments[0].thumbnail.content, b"cover")
+        other = self.telegram_bot(456)
+        self.send_video(other, service.get_content_by_url(self.youtube))
+        self.assertEqual(other.api_handler.send_video.call_args.kwargs["files"]["video"].getvalue(), self.content)
+        entry = VideoCache.objects.get()
+        self.assertEqual(entry.metadata["telegram_file_ids"], {"123": "video-123", "456": "video-456"})
+        self.assertEqual(entry.created_at, original.created_at)
+        self.assertNotIn("test-only", str(entry.metadata) + str(self.redis.mock_calls))
+
+    def test_rejected_id_reuploads_video_and_thumbnail_once_and_replaces_id(self):
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        self.send_video(bot, service.get_content_by_url(self.youtube))
+        stale = VideoCache.objects.get()
+        result = service.get_content_by_url(self.youtube)
+        bot.api_handler.send_video.reset_mock()
+        bot.api_handler.send_video.side_effect = [
+            {"ok": False, "error_code": 400, "description": "Bad Request: wrong file identifier/HTTP URL specified"},
+            {"ok": True, "result": {"video": {"file_id": "replacement"}}},
+        ]
+        with self.assertLogs("bot", "ERROR") as logs:
+            self.assertTrue(self.send_video(bot, result, peer_id=2).success)
+        bot.api_handler.send_message.assert_not_called()
+        self.assertIn("reason=invalid_file_id", logs.output[0])
+        self.assertNotIn("video-123", str(logs.output))
+        first, retry = bot.api_handler.send_video.call_args_list
+        self.assertEqual(first.kwargs["video"], "video-123")
+        self.assertIsNone(retry.kwargs["video"])
+        self.assertEqual(retry.kwargs["files"]["video"].getvalue(), self.content)
+        self.assertEqual(retry.kwargs["files"]["thumbnail"].getvalue(), b"cover")
+        stale.replace_telegram_file_id("123", "video-123", None)
+        self.assertEqual(VideoCache.objects.get().telegram_file_id("123"), "replacement")
+        service.service.download_video.assert_called_once()
+
+    def test_waiter_can_recover_a_rejected_id_without_overwriting_another_chats_repair(self):
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        first = service.get_content_by_url(self.youtube)
+        waiter = service.get_content_by_url(self.youtube)
+        self.send_video(bot, first)
+        late = service.get_content_by_url(self.youtube)
+        send = bot.api_handler.send_video
+        send.reset_mock()
+        rejected = {"ok": False, "error_code": 400, "description": "Bad Request: FILE_REFERENCE_EXPIRED"}
+        success = {"ok": True, "result": {"video": {"file_id": "replacement"}}}
+        send.side_effect = [rejected, success, rejected, success]
+        with self.assertLogs("bot", "ERROR"):
+            self.assertTrue(self.send_video(bot, waiter).success)
+            self.assertTrue(self.send_video(bot, late).success)
+        self.assertEqual(
+            [call.kwargs["video"] for call in send.call_args_list], ["video-123", None, "video-123", "replacement"]
+        )
+        self.assertEqual(VideoCache.objects.get().telegram_file_id("123"), "replacement")
+
+    def test_rejected_id_does_not_duplicate_caption_chunks_or_send_an_error(self):
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        self.send_video(bot, service.get_content_by_url(self.youtube))
+        send = bot.api_handler.send_video
+        send.reset_mock()
+        send.side_effect = [
+            {"ok": False, "error_code": 400, "description": "Bad Request: FILE_REFERENCE_EXPIRED"},
+            {"ok": True, "result": {"video": {"file_id": "replacement"}}},
+        ]
+        caption = "caption " * 180
+        with self.assertLogs("bot", "ERROR"):
+            self.assertTrue(self.send_video(bot, service.get_content_by_url(self.youtube), text=caption).success)
+        original, retry = send.call_args_list
+        self.assertEqual(original.kwargs["caption"], retry.kwargs["caption"])
+        bot.api_handler.send_message.assert_called_once()
+        self.assertEqual(retry.kwargs["caption"] + bot.api_handler.send_message.call_args.kwargs["text"], caption)
+
+    def test_telegram_failures_never_replay_an_ambiguous_send_or_cache_a_non_video(self):
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        first = service.get_content_by_url(self.youtube)
+        send = bot.api_handler.send_video
+        for response in (
+            {"ok": False, "error_code": 403, "description": "Forbidden"},
+            {"ok": True, "result": {"document": {"file_id": "not-video"}}},
+            {"ok": True, "result": {"video": {"file_unique_id": "not-reusable"}}},
+        ):
+            send.return_value = response
+            self.assertEqual(self.send_video(bot, first).success, response["ok"])
+            self.assertIsNone(VideoCache.objects.get().telegram_file_id("123"))
+        send.return_value = {"ok": True, "result": {"video": {"file_id": "cached"}}}
+        self.send_video(bot, first)
+        hit = service.get_content_by_url(self.youtube)
+        for code, description in ((400, "can't parse entities"), (429, "Too Many Requests"), (500, "Internal error")):
+            send.reset_mock()
+            send.return_value = {"ok": False, "error_code": code, "description": description}
+            self.assertFalse(self.send_video(bot, hit).success)
+            send.assert_called_once()
+        send.reset_mock()
+        send.side_effect = TimeoutError()
+        self.assertFalse(self.send_video(bot, hit).success)
+        send.assert_called_once()
+        self.assertEqual(VideoCache.objects.get().telegram_file_id("123"), "cached")
+
+    def test_upload_cache_failures_do_not_replay_delivery_or_publish_unlocked_ids(self):
+        service = self.youtube_service([])
+        bot = self.telegram_bot()
+        item = service.get_content_by_url(self.youtube)
+        with patch.object(VideoCache, "replace_telegram_file_id", side_effect=DatabaseError), self.assertLogs("bot"):
+            self.assertTrue(self.send_video(bot, item).success)
+        bot.api_handler.send_video.assert_called_once()
+        for failure in (ConnectionError(), Mock(acquire=lambda: False), Mock(owned=lambda: False)):
+            self.redis.lock.side_effect = [failure]
+            bot.api_handler.send_video.reset_mock()
+            self.assertTrue(self.send_video(bot, item).success)
+            bot.api_handler.send_video.assert_called_once()
+            self.assertIsNone(VideoCache.objects.get().telegram_file_id("123"))
 
     def test_instagram_post_and_reel_caption_rules_do_not_leak_across_paths(self):
         post = InstagramAPIData()

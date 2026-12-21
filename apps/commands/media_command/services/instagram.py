@@ -15,7 +15,7 @@ class InstagramService(MediaService):
         self.service = InstagramParser()
 
     def get_content_by_url(self, url: str) -> MediaServiceResponse:
-        return self._cached_short(self._cache_key(url), lambda: self._get_content_by_url(url))
+        return self._get_cached_video(self._cache_key(url), lambda: self._get_content_by_url(url))
 
     @staticmethod
     def _cache_key(url: str) -> VideoKey | None:

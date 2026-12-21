@@ -9,6 +9,27 @@ TelegramFiles = dict[str, Any]
 TelegramMedia = list[dict[str, Any]]
 
 
+def is_invalid_file_id(response: TelegramResponse) -> bool:
+    # Never resend on an ambiguous transport failure, rate limit or chat error.
+    if response.get("ok") or response.get("error_code") != 400:
+        return False
+    description = response.get("description", "").lower()
+    return any(
+        reason in description
+        for reason in (
+            "wrong file identifier",
+            "wrong remote file identifier",
+            "invalid file id",
+            "invalid file_id",
+            "file_id_invalid",
+            "file_reference_expired",
+            "file_reference_invalid",
+            "file reference expired",
+            "file reference has expired",
+        )
+    )
+
+
 class TelegramAPIRequestMode(Enum):
     TG_SERVER = 0
     LOCAL_SERVER = 1

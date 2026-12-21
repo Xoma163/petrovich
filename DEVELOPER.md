@@ -746,7 +746,7 @@ constraint cannot represent variants. Delete private entries via the ORM first t
   `--cache`. Public files use the existing `FileField` and 30-day retention. New uploads use unique
   paths so an expired link cannot point at a later upload with the same title. Check Boosty access
   before calling this method. Do not mix public and private lookups.
-- `MediaService._cached_short()` returns fresh `VideoAttachment` objects for individual TikTok
+- `MediaService._get_cached_video()` returns fresh `VideoAttachment` objects for individual TikTok
   videos, Instagram videos (including Reels) and YouTube Shorts. Reuse lasts 14 days from creation,
   even across chats. Validate links and sender roles first. Apply captions, sender, reply, spoiler,
   audio extraction and disk export to the current request, never to the saved response. No reuse
@@ -759,6 +759,27 @@ Redis lock, then read again under it. The full key includes service, ID and vari
 quality/language or Instagram post kind). Ignore tracking parameters; hash opaque share tokens.
 TikTok share redirects use a separate Redis key. Wait up to 30 seconds for a lock with a 300-second
 lease. On lock failure a miss can still download, but must not publish without ownership.
+
+`MediaService.send_cached_video()` handles private video reuse, not `TgBot.send_video()`.
+Keep the private row on `MediaServiceResponse`, not the attachment. Use the normal
+`bot.send_response_message_item(rmi)` and read `br.response["result"]["video"]["file_id"]`
+only after `br.success`. Store IDs in `VideoCache.metadata["telegram_file_ids"]`,
+keyed by numeric bot ID, never by token or chat. A separate Redis lock per bot and file generation
+coordinates the first upload. Recheck the row under the lock and send waiting chats by ID after
+releasing it. The same 30-second wait and 300-second lease apply; on timeout an independent upload
+is allowed. A warm hit skips MP4 and thumbnail reads unless `--audio` or `--save` needs the bytes.
+`return_file_id_error=True` returns a rejected ID error to the caller without notifying the
+chat first. Only that explicit error permits one retry with a newer ID or the verified disk copy. Never
+replay a send on timeouts, unrelated Telegram errors or cache write failures. Search for
+`result=telegram_hit` to distinguish Telegram reuse from a disk hit.
+
+In `logs/debug.log`, group `video_cache` events by `trace` (one message) and `lock` (one
+contended resource). Both are short diagnostic hashes, not the Redis key or Telegram ID.
+`stage` separates `redirect`, `download`, `disk` and `upload`. `elapsed_ms` on `lock_acquired`
+measures the wait; on `lock_released` it measures time held. For three simultaneous requests
+on a cold cache, expect one `fetch_start` at `stage=download`, one `upload_start`, one
+`file_id_saved` and two `telegram_hit` events. `lock_timeout` permits an independent transfer;
+`file_id_not_saved` means delivery succeeded but no ID was published by that worker.
 
 Private MP4s and optional JPEG thumbnails live in `.video-cache/<service>/` outside `MEDIA_ROOT`;
 never serve this directory. The DB row publishes a fresh pair of filenames only after writing.

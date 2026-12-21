@@ -36,7 +36,7 @@ class YoutubeVideoService(MediaService):
             return self._download(url, audio_language)
         quality = "best" if self.media_keys.high_resolution else "default"
         key = VideoKey(self.cache_service, video_id, f"{quality}:{audio_language or 'original'}")
-        return self._cached_short(key, lambda: self._download(url, audio_language))
+        return self._get_cached_video(key, lambda: self._download(url, audio_language))
 
     @staticmethod
     def _video_id(url: str) -> str | None:

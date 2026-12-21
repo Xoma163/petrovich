@@ -328,7 +328,11 @@ class Media(AcceptExtraCommand):
             self.bot.send_response_message_item(audio)
             messages.append(audio)
         messages.append(rmi)
-        br = self.bot.send_response_message_item(rmi)
+        if rmi.attachments and media_response.private_cache and not media_keys.audio_only:
+            with media_log_filter.set(self.event.log_filter):
+                br = MediaService.send_cached_video(self.bot, rmi, media_response.private_cache)
+        else:
+            br = self.bot.send_response_message_item(rmi)
         if br.success:
             self.bot.delete_messages(self.event.peer_id, self.event.message.id)
         return ResponseMessage(messages, send=False)

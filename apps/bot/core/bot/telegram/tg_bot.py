@@ -10,7 +10,7 @@ from apps.bot.core.bot.bot import Bot
 from apps.bot.core.bot_response import BotResponse
 from apps.bot.core.chat_action_sender import ChatActionSender
 from apps.bot.core.chat_actions import ChatActionEnum, TG_CHAT_ACTIONS
-from apps.bot.core.connectors.telegram.telegram import TelegramAPI, TelegramAPIRequestMode
+from apps.bot.core.connectors.telegram.telegram import TelegramAPI, TelegramAPIRequestMode, is_invalid_file_id
 from apps.bot.core.event.event import Event
 from apps.bot.core.event.telegram.tg_event import TgEvent
 from apps.bot.core.messages.attachments.attachment import Attachment
@@ -40,6 +40,11 @@ class TgBot(Bot):
     STROKE_TAG = "s"
     UNDERLINE_TAG = "u"
     QUOTE_TAG = "blockquote"
+
+    @property
+    def bot_id(self) -> str | None:
+        bot_id, separator, _ = self.api_handler.token.partition(":")
+        return bot_id if separator and bot_id.isdecimal() else None
 
     @property
     def max_video_size_mb(self):
@@ -199,7 +204,9 @@ class TgBot(Bot):
             raise PError()
         return r
 
-    def send_response_message_item(self, rmi: ResponseMessageItem, _retry=False) -> BotResponse:
+    def send_response_message_item(
+        self, rmi: ResponseMessageItem, _retry=False, *, return_file_id_error: bool = False
+    ) -> BotResponse:
         """
         Отправка ResponseMessageItem сообщения
         Возвращает {success:bool, response:Response.json()}
@@ -231,6 +238,8 @@ class TgBot(Bot):
 
         if r["ok"]:
             return BotResponse(True, r)
+        if return_file_id_error and is_invalid_file_id(r):
+            return BotResponse(False, r)
 
         # Непредвиденная ошибка телеги
         skip_errors = [
@@ -288,7 +297,7 @@ class TgBot(Bot):
             log_level = "warning"
         elif error in catch_errors_reply_to_not_found and not _retry:
             rmi.reply_to = None
-            return self.send_response_message_item(rmi, _retry=True)
+            return self.send_response_message_item(rmi, _retry=True, return_file_id_error=return_file_id_error)
         else:
             msg = self.ERROR_MSG
             log_level = "error"
@@ -336,6 +345,10 @@ class TgBot(Bot):
             r = self.send_message(rmi)
 
         # Отправка чанков отдельно
+        if chunks and rmi.attachments and is_invalid_file_id(r):
+            # Keep the entire caption for a retry, without sending its tail twice.
+            rmi.text = "".join(chunks)
+            return r
         if chunks:
             for chunk in chunks[1:]:
                 rmi.text = chunk

@@ -52,6 +52,32 @@ class VideoCache(TimeStampModelMixin):
     def register_hit(self):
         type(self).objects.filter(pk=self.pk).update(hits=models.F("hits") + 1)
 
+    def telegram_file_id(self, bot_id: str, *, refresh: bool = False) -> str | None:
+        if refresh:
+            metadata = self._generation().values_list("metadata", flat=True).first()
+            if metadata is None:
+                return None
+            self.metadata = metadata
+        return self.metadata.get("telegram_file_ids", {}).get(bot_id)
+
+    def _generation(self):
+        return type(self).objects.filter(pk=self.pk, kind=self.Kind.PRIVATE, filename=self.filename)
+
+    def replace_telegram_file_id(self, bot_id: str, previous: str | None, file_id: str | None) -> bool:
+        # A late rejection or an expired lock must not overwrite a newer upload.
+        if self.telegram_file_id(bot_id) != previous:
+            return False
+        ids = self.metadata.get("telegram_file_ids", {}).copy()
+        if file_id:
+            ids[bot_id] = file_id
+        else:
+            ids.pop(bot_id, None)
+        metadata = {**self.metadata, "telegram_file_ids": ids}
+        if self._generation().filter(metadata=self.metadata).update(metadata=metadata):
+            self.metadata = metadata
+            return True
+        return False
+
     @classmethod
     def _private_entries(cls, key: VideoKey):
         return cls.objects.filter(
@@ -69,7 +95,7 @@ class VideoCache(TimeStampModelMixin):
             # generation: the unique constraint will reject the stale insert.
             if previous_id is not None:
                 cls._private_entries(key).filter(pk=previous_id).delete()
-            cls.objects.create(
+            return cls.objects.create(
                 kind=cls.Kind.PRIVATE,
                 service=key.service,
                 video_id=key.video_id,
