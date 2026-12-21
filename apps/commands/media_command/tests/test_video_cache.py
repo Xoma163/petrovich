@@ -29,7 +29,6 @@ from apps.connectors.parsers.media_command.tiktok import TikTok
 from apps.shared.exceptions import PSkip, PWarning
 from apps.shared.management.commands.auto_delete import Command
 from apps.shared.utils.downloader import Downloader
-from apps.shared.utils.media_logging import media_log_filter
 from apps.shared.utils.video import video_cache
 from apps.shared.utils.video.video_cache import VideoFiles, VideoKey
 from apps.shared.utils.video.video_handler import VideoHandler
@@ -218,20 +217,10 @@ class ShortVideoCacheTests(TransactionTestCase):
         data = VideoData(video_download_url="https://example.com/video")
         with (
             patch.object(TikTok, "get_post", return_value=data) as extract,
-            self.assertLogs("bot", "INFO") as logs,
+            self.assertNoLogs("bot", "INFO"),
             ThreadPoolExecutor(3) as pool,
         ):
             self.assertEqual(list(pool.map(request, (1, 2, 3))), [True] * 3)
-        events = "\n".join(logs.output)
-        self.assertEqual(events.count("result=fetch_start stage=download"), 1)
-        self.assertEqual(events.count("result=stored stage=disk"), 1)
-        self.assertEqual(events.count("result=upload_start stage=upload"), 1)
-        self.assertEqual(events.count("result=file_id_saved stage=upload"), 1)
-        self.assertEqual(events.count("result=hit_after_wait stage=upload"), 2)
-        self.assertEqual(events.count("result=telegram_hit stage=upload"), 2)
-        self.assertEqual(events.count("result=lock_acquired"), events.count("result=lock_released"))
-        self.assertNotIn("video-123", events)
-        self.assertNotIn("media:lock:", events)
         extract.assert_called_once()
         self.download.assert_called_once()
         sends = [call.kwargs for call in bot.api_handler.send_video.call_args_list]
@@ -249,34 +238,20 @@ class ShortVideoCacheTests(TransactionTestCase):
                 self.assertEqual(send["files"]["video"].getvalue(), self.content)
         self.assertEqual(VideoCache.objects.get().telegram_file_id("123"), "video-123")
 
-    def test_cache_trace_correlates_both_locks_without_logging_identifiers(self):
-        context = {"chat_id": "private-chat", "message_id": "private-message"}
-        service = self.youtube_service([])
-        bot = self.telegram_bot()
-        with media_log_filter.set(context), self.assertLogs("bot", "INFO") as logs:
-            self.send_video(bot, service.get_content_by_url(self.youtube))
-        events = [record.getMessage() for record in logs.records if record.getMessage().startswith("video_cache ")]
-        traces = {event.split("trace=")[1].split()[0] for event in events}
-        self.assertEqual(len(traces), 1)
-        self.assertRegex(traces.pop(), r"^[0-9a-f]{12}$")
-        locks = [event.split(" lock=")[1].split()[0] for event in events if "result=lock_acquired" in event]
-        self.assertEqual(len(set(locks)), 2)
-        for label in ("private-chat", "private-message", "abc123XYZ_-", "test-only", "video-123", ".mp4"):
-            self.assertNotIn(label, str(events))
-        self.assertIn("result=lock_released stage=upload", events[-1])
-
-    def test_cache_logs_timeout_and_release_after_failed_download(self):
+    def test_failed_download_releases_lock_and_timeout_does_not_publish(self):
         key = VideoKey("tiktok", "private-video")
-        with self.assertLogs("bot", "INFO") as logs, self.assertRaises(TimeoutError):
+        lock = Mock()
+        timeout = Mock(acquire=lambda: False)
+        self.redis.lock.side_effect = [lock, timeout]
+        with self.assertRaises(TimeoutError):
             video_cache.cached_download(key, lambda: None, Mock(side_effect=TimeoutError), Mock())
-        self.assertIn("result=fetch_failed", logs.output[-2])
-        self.assertIn("result=lock_released", logs.output[-1])
-        self.redis.lock.side_effect = [Mock(acquire=lambda: False)]
-        with self.assertLogs("bot", "INFO") as logs:
-            video_cache.cached_download(key, lambda: None, lambda: b"content", Mock())
-        self.assertIn("result=lock_timeout", str(logs.output))
-        self.assertNotIn("result=lock_released", str(logs.output))
-        self.assertIn("result=write_skipped", str(logs.output))
+        lock.release.assert_called_once()
+        save = Mock()
+        with self.assertLogs("bot", "ERROR") as logs:
+            video_cache.cached_download(key, lambda: None, lambda: b"content", save)
+        self.assertIn("reason=lock_failed", logs.output[0])
+        timeout.release.assert_not_called()
+        save.assert_not_called()
 
     def test_telegram_hit_skips_disk_and_preserves_bytes_for_audio_and_export(self):
         service = self.youtube_service([])

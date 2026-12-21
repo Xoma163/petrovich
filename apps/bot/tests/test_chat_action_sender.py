@@ -71,3 +71,13 @@ class ChatActionSenderTests(SimpleTestCase):
             worker = self.thread.call_args.kwargs
         worker["target"](*worker["args"])
         self.action.assert_not_called()
+
+    def test_busy_lease_is_distinguishable_from_a_stopped_worker(self):
+        owner, nested = Mock(), Mock()
+        nested.acquire.return_value = False
+        self.cache.lock.side_effect = [owner, nested]
+        with self.assertLogs("bot", "DEBUG") as logs, self.sender(-123456789), self.sender(-123456789):
+            pass
+        self.assertEqual([vars(record)["args"][0] for record in logs.records], ["started", "lease_busy", "stopped"])
+        self.assertEqual(len({vars(record)["chat_ref"] for record in logs.records}), 1)
+        self.assertNotIn("123456789", str(logs.output))

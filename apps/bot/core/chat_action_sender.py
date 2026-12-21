@@ -8,7 +8,7 @@ from django_redis.exceptions import ConnectionInterrupted
 from redis.exceptions import LockError, RedisError
 from redis.lock import Lock
 
-from apps.bot.core.chat_actions import ChatActionEnum
+from apps.bot.core.chat_actions import ChatActionEnum, chat_target
 
 
 logger = logging.getLogger("bot")
@@ -35,6 +35,18 @@ class ChatActionSender:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.stop_chat_action_thread()
 
+    def _log_action(self, result: str, error: Exception | None = None):
+        if self.chat_action != ChatActionEnum.UPLOAD_VIDEO and error is None:
+            return
+        logger.log(
+            logging.WARNING if error else logging.DEBUG,
+            "chat_action result=%s indicator=%s error=%s",
+            result,
+            self.chat_action,
+            type(error).__name__ if error else "-",
+            extra=chat_target(self.peer_id, self.message_thread_id),
+        )
+
     def set_chat_action_thread(self):
         if not self.send_chat_action or not self.peer_id or not self.chat_action or self._owner is not None:
             return
@@ -44,13 +56,15 @@ class ChatActionSender:
                 self.__get_key(), timeout=self.LEASE_SECONDS, blocking=False, thread_local=False
             )
             if not lock.acquire():
+                self._log_action("lease_busy")
                 return
         except REDIS_ERRORS as error:
-            logger.warning("chat_action acquire_failed error=%s", type(error).__name__)
+            self._log_action("acquire_failed", error)
             return
 
         self._owner = (lock, threading.Event())
         try:
+            self._log_action("started")
             threading.Thread(target=self._set_chat_action_thread, args=self._owner).start()
         except RuntimeError:
             self.stop_chat_action_thread()
@@ -66,9 +80,11 @@ class ChatActionSender:
             lock.release()
         except LockError:
             # The lease expired. Another sender may already own this chat.
-            return
+            self._log_action("lease_expired")
         except REDIS_ERRORS as error:
-            logger.warning("chat_action release_failed error=%s", type(error).__name__)
+            self._log_action("release_failed", error)
+        else:
+            self._log_action("stopped")
 
     def _set_chat_action_thread(self, lock: Lock, stopped: threading.Event):
         while not stopped.is_set():
@@ -78,9 +94,11 @@ class ChatActionSender:
             try:
                 lock.reacquire()
             except LockError:
+                if not stopped.is_set():
+                    self._log_action("lease_lost")
                 return
             except REDIS_ERRORS as error:
-                logger.warning("chat_action refresh_failed error=%s", type(error).__name__)
+                self._log_action("refresh_failed", error)
                 return
 
     def __get_key(self):

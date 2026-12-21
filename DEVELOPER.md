@@ -209,6 +209,13 @@ disabled senders must not clear an outer sender's indicator. The worker refreshe
 its 15-second lease expires if the process dies. Use a fresh lock per acquisition and share its
 token only with that worker (`thread_local=False`).
 
+For Telegram indicator diagnostics, correlate `sendChatAction` and `sendVideo` records in
+`logs/debug.log` by `tg_trace` (one Request instance, normally one webhook), `chat_ref` and
+`topic_ref` (hashes of the actual outbound destination). Inspect `peer_kind`, `indicator`,
+`elapsed_ms` and the API response. A positive numeric peer is private; a negative one can
+be a group or channel. `chat_action` events distinguish a busy lease from a stopped worker,
+lease loss or a transport failure. A successful response does not prove client rendering.
+
 For local debugging without exposing a webhook, `python manage.py poll_tg` runs Telegram `getUpdates` polling through the same `TgBot.parse()` path. Use `--drop-webhook` when Telegram still has a webhook configured; add `--drop-pending-updates` only when old queued updates should be discarded.
 
 ### GitHub ingress
@@ -770,16 +777,8 @@ releasing it. The same 30-second wait and 300-second lease apply; on timeout an 
 is allowed. A warm hit skips MP4 and thumbnail reads unless `--audio` or `--save` needs the bytes.
 `return_file_id_error=True` returns a rejected ID error to the caller without notifying the
 chat first. Only that explicit error permits one retry with a newer ID or the verified disk copy. Never
-replay a send on timeouts, unrelated Telegram errors or cache write failures. Search for
-`result=telegram_hit` to distinguish Telegram reuse from a disk hit.
-
-In `logs/debug.log`, group `video_cache` events by `trace` (one message) and `lock` (one
-contended resource). Both are short diagnostic hashes, not the Redis key or Telegram ID.
-`stage` separates `redirect`, `download`, `disk` and `upload`. `elapsed_ms` on `lock_acquired`
-measures the wait; on `lock_released` it measures time held. For three simultaneous requests
-on a cold cache, expect one `fetch_start` at `stage=download`, one `upload_start`, one
-`file_id_saved` and two `telegram_hit` events. `lock_timeout` permits an independent transfer;
-`file_id_not_saved` means delivery succeeded but no ID was published by that worker.
+replay a send on timeouts, unrelated Telegram errors or cache write failures. Routine cache
+operations are silent; keep warnings and fallback diagnostics for failures.
 
 Private MP4s and optional JPEG thumbnails live in `.video-cache/<service>/` outside `MEDIA_ROOT`;
 never serve this directory. The DB row publishes a fresh pair of filenames only after writing.
@@ -787,8 +786,7 @@ Keep CDN URLs, cookies and request headers out of private metadata. Preserve 2 G
 `post_delete` removes files after commit, including admin deletions. `crontab_handler` schedules
 `auto_delete` daily at 09:00 Europe/Samara to remove stale rows and abandoned private files.
 The handler checks the previous minute, so a minutely runner dispatches this job at 09:01.
-Search `logs/debug.log` for `video_cache service=<name> result=hit`. Tests must redirect
-`video_cache.ROOT` to a temporary directory, especially before exercising cleanup.
+Tests must redirect `video_cache.ROOT` to a temporary directory, especially before exercising cleanup.
 
 Supported service families discovered in code include:
 

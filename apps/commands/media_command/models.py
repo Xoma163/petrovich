@@ -63,10 +63,10 @@ class VideoCache(TimeStampModelMixin):
     def _generation(self):
         return type(self).objects.filter(pk=self.pk, kind=self.Kind.PRIVATE, filename=self.filename)
 
-    def replace_telegram_file_id(self, bot_id: str, previous: str | None, file_id: str | None) -> bool:
+    def replace_telegram_file_id(self, bot_id: str, previous: str | None, file_id: str | None) -> None:
         # A late rejection or an expired lock must not overwrite a newer upload.
         if self.telegram_file_id(bot_id) != previous:
-            return False
+            return
         ids = self.metadata.get("telegram_file_ids", {}).copy()
         if file_id:
             ids[bot_id] = file_id
@@ -75,8 +75,6 @@ class VideoCache(TimeStampModelMixin):
         metadata = {**self.metadata, "telegram_file_ids": ids}
         if self._generation().filter(metadata=self.metadata).update(metadata=metadata):
             self.metadata = metadata
-            return True
-        return False
 
     @classmethod
     def _private_entries(cls, key: VideoKey):

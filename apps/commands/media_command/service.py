@@ -5,7 +5,6 @@ import shutil
 from collections.abc import Callable, Sequence
 from copy import copy
 from hashlib import sha256
-from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 from uuid import uuid4
@@ -27,14 +26,7 @@ from apps.commands.media_command.models import VideoCache
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.shared.utils.media_logging import log_media_fallback
 from apps.shared.utils.utils import prepare_filename
-from apps.shared.utils.video.video_cache import (
-    CACHE_ERRORS,
-    VideoFiles,
-    VideoKey,
-    cached_download,
-    log_video_cache,
-    video_lock,
-)
+from apps.shared.utils.video.video_cache import CACHE_ERRORS, VideoFiles, VideoKey, cached_download, video_lock
 from petrovich.settings import PETROVICH_DOMAIN, env
 
 if TYPE_CHECKING:
@@ -176,7 +168,6 @@ class MediaService:
                 result.private_cache = VideoCache.store_private(
                     key, files.filename, len(video.content), metadata, previous_id
                 )
-                log_video_cache(key.service, "disk", "stored")
 
     @classmethod
     def send_cached_video(cls, bot: "TgBot", rmi: ResponseMessageItem, entry: VideoCache) -> BotResponse:
@@ -195,22 +186,13 @@ class MediaService:
         rmi.attachments = [video]
         video.file_id = entry.telegram_file_id(bot_id)
         if video.file_id:
-            br = cls._send_by_file_id(bot, rmi, entry.service, allow_retry=True)
+            br = bot.send_response_message_item(rmi, return_file_id_error=True)
         else:
-            log_video_cache(entry.service, "upload", "file_id_miss")
             br = cls._upload_video(bot, rmi, entry, bot_id)
 
         if not br.success and video.file_id and is_invalid_file_id(br.response):
-            log_video_cache(entry.service, "upload", "file_id_rejected")
             log_media_fallback(entry.service, "telegram_file_id", "upload", "invalid_file_id", stage="send")
             return cls._upload_video(bot, rmi, entry, bot_id, rejected=video.file_id)
-        return br
-
-    @staticmethod
-    def _send_by_file_id(bot: "TgBot", rmi: ResponseMessageItem, service: str, *, allow_retry: bool) -> BotResponse:
-        started = monotonic()
-        br = bot.send_response_message_item(rmi, return_file_id_error=allow_retry)
-        log_video_cache(service, "upload", "telegram_hit" if br.success else "telegram_failed", started=started)
         return br
 
     @classmethod
@@ -222,7 +204,7 @@ class MediaService:
         key = VideoKey(entry.service, entry.filename, f"telegram:{bot_id}")
         with (
             ChatActionSender(bot, ChatActionEnum.UPLOAD_VIDEO, rmi.peer_id, rmi.message_thread_id),
-            video_lock(key, stage="upload") as lock,
+            video_lock(key, fallback="upload") as lock,
         ):
             try:
                 video.file_id = entry.telegram_file_id(bot_id, refresh=True)
@@ -238,36 +220,27 @@ class MediaService:
             if not video.file_id:
                 if not video.content:
                     cls._load_video_from_disk(entry, video)
-                started = monotonic()
-                log_video_cache(entry.service, "upload", "upload_start")
                 br = bot.send_response_message_item(rmi)
-                result = "upload_done" if br.success else "upload_failed"
-                log_video_cache(entry.service, "upload", result, started=started)
                 if br.success and lock:
                     cls._save_telegram_file_id(entry, bot_id, br, lock)
-                elif br.success:
-                    log_video_cache(entry.service, "upload", "file_id_not_saved")
                 return br
 
         # Another chat uploaded the video. Release the lock before sending by ID.
-        log_video_cache(entry.service, "upload", "hit_after_wait")
-        return cls._send_by_file_id(bot, rmi, entry.service, allow_retry=rejected is None)
+        return bot.send_response_message_item(rmi, return_file_id_error=rejected is None)
 
     @staticmethod
     def _save_telegram_file_id(entry: VideoCache, bot_id: str, br: BotResponse, lock) -> None:
         try:
             file_id = br.response["result"]["video"]["file_id"]
         except KeyError, TypeError:
-            file_id = None
+            return
         if not isinstance(file_id, str) or not file_id:
-            log_video_cache(entry.service, "upload", "file_id_missing")
             return
         try:
-            saved = lock.owned() and entry.replace_telegram_file_id(bot_id, None, file_id)
-            log_video_cache(entry.service, "upload", "file_id_saved" if saved else "file_id_not_saved")
+            if lock.owned():
+                entry.replace_telegram_file_id(bot_id, None, file_id)
         except CACHE_ERRORS as error:
             # The message was delivered. A cache failure must never replay it.
-            log_video_cache(entry.service, "upload", "file_id_not_saved")
             logger.warning("video_cache result=telegram_write_failed error=%s", type(error).__name__)
 
     def _video_response(

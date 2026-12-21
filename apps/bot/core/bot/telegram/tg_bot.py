@@ -3,13 +3,14 @@ import threading
 from collections.abc import Callable
 from copy import copy
 from math import inf
+from time import monotonic
 from typing import Any
 
 from apps.bot.consts import PlatformEnum
 from apps.bot.core.bot.bot import Bot
 from apps.bot.core.bot_response import BotResponse
 from apps.bot.core.chat_action_sender import ChatActionSender
-from apps.bot.core.chat_actions import ChatActionEnum, TG_CHAT_ACTIONS
+from apps.bot.core.chat_actions import ChatActionEnum, TG_CHAT_ACTIONS, chat_target
 from apps.bot.core.connectors.telegram.telegram import TelegramAPI, TelegramAPIRequestMode, is_invalid_file_id
 from apps.bot.core.event.event import Event
 from apps.bot.core.event.telegram.tg_event import TgEvent
@@ -734,11 +735,25 @@ class TgBot(Bot):
         """
         tg_chat_action = TG_CHAT_ACTIONS[chat_action]
 
+        def send():
+            started = monotonic()
+            try:
+                self.api_handler.send_chat_action(chat_id, tg_chat_action, message_thread_id)
+            except Exception as error:
+                # The HTTP exception may contain the bot token in the request URL.
+                self.logger.warning(
+                    "chat_action result=request_failed error=%s",
+                    type(error).__name__,
+                    extra={
+                        **chat_target(chat_id, message_thread_id),
+                        "tg_trace": self.api_handler.requests.trace,
+                        "indicator": tg_chat_action,
+                        "elapsed_ms": round((monotonic() - started) * 1000),
+                    },
+                )
+
         # no wait for response
-        threading.Thread(
-            target=self.api_handler.send_chat_action,
-            args=(chat_id, tg_chat_action, message_thread_id),
-        ).start()
+        threading.Thread(target=send).start()
 
     def get_mention(self, profile: Profile) -> str:
         """
