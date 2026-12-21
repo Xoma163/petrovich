@@ -1,8 +1,12 @@
+from hashlib import sha256
+from urllib.parse import urlsplit
+
 from apps.bot.consts import RoleEnum
 from apps.commands.media_command.service import MediaServiceResponse, MediaService
 from apps.connectors.parsers.media_command.instagram import InstagramAPIDataItem, InstagramAPIData
 from apps.connectors.parsers.media_command.instagram import InstagramParser
 from apps.shared.exceptions import PWarning
+from apps.shared.utils.video.video_cache import VideoKey
 
 
 class InstagramService(MediaService):
@@ -11,6 +15,19 @@ class InstagramService(MediaService):
         self.service = InstagramParser()
 
     def get_content_by_url(self, url: str) -> MediaServiceResponse:
+        return self._cached_short(self._cache_key(url), lambda: self._get_content_by_url(url))
+
+    @staticmethod
+    def _cache_key(url: str) -> VideoKey | None:
+        path = urlsplit(url).path
+        if match := InstagramParser.MEDIA_PATH.fullmatch(path):
+            kind = "reel" if match[1] in ("reel", "reels") else "p"
+            return VideoKey("instagram", match[2], kind)
+        if InstagramParser.SHARE_PATH.fullmatch(path):
+            return VideoKey("instagram", sha256(path.rstrip("/").encode()).hexdigest(), "share")
+        return None
+
+    def _get_content_by_url(self, url: str) -> MediaServiceResponse:
         data: InstagramAPIData = self.service.get_data(url)
         if data.is_highlight:
             photos = sum(item.content_type == InstagramAPIDataItem.CONTENT_TYPE_IMAGE for item in data.items)

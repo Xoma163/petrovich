@@ -1,5 +1,3 @@
-import datetime
-
 from django.core.management.base import BaseCommand
 
 from apps.bot.models import ProfileSettings, ChatSettings
@@ -13,9 +11,7 @@ class Command(BaseCommand):
 
     @staticmethod
     def delete_video_caches():
-        DAYS = 30
-        dt = datetime.datetime.now().date() - datetime.timedelta(days=DAYS)
-        VideoCache.objects.filter(created_at__lte=dt).delete()
+        VideoCache.delete_expired()
 
     # ToDo: Костыль
     @staticmethod

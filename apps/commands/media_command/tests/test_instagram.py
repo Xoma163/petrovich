@@ -126,6 +126,7 @@ class InstagramParserTests(SimpleTestCase):
         self.assertIsNone(data.items[0].thumbnail_url)
 
     def test_service_preserves_mixed_carousel_order_and_video_thumbnail(self):
+        self.enterContext(patch.object(InstagramService, "_cached_short", side_effect=lambda key, download: download()))
         media = self.post(carousel_media=[self.photo, self.video], carousel_media_count=2)
         self.extract.return_value = {"instagram_media": media}
         event = SimpleNamespace(peer_id=1, message_thread_id=2)

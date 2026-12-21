@@ -29,6 +29,7 @@ cloc.exe
 # Django
 /static
 media/
+/.video-cache/
 
 # log
 /logs

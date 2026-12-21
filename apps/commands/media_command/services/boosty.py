@@ -19,6 +19,8 @@ class _InvalidContentLength(requests.RequestException):
 
 
 class BoostyService(MediaService):
+    cache_service = "boosty"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -38,34 +40,26 @@ class BoostyService(MediaService):
         video_data = self.service.get_video_info(url, auth_cookie)
         if not video_data.channel_id or not video_data.video_id or not video_data.title:
             raise PWarning(Boosty.UNAVAILABLE)
-        if cached := self._get_cached(video_data.channel_id, video_data.video_id, video_data.title):
-            return cached
+        return self._video_response(
+            video_data,
+            self.service.normalize_url(url),
+            lambda: self._download_with_fallback(video_data, url, auth_cookie),
+        )
 
+    def _download_with_fallback(self, video_data: VideoData, url: str, auth_cookie: str | None) -> VideoAttachment:
         started = monotonic()
         try:
-            va = self._download_video(video_data)
+            return self._download_video(video_data)
         except (requests.RequestException, PWarning) as error:
             if not (video_data.extra_data or {}).get("from_yt_dlp"):
                 raise
             stage = "download" if video_data.video_download_url else "format"
             reason = "invalid_content_length" if isinstance(error, _InvalidContentLength) else "download_failed"
             log_media_fallback("boosty", "yt_dlp", "requests", reason, stage=stage, error=error, started=started)
-            va = None
-        if va is None:
-            fallback = self.service.get_http_video_info(url, auth_cookie)
-            if (fallback.channel_id, fallback.video_id) != (video_data.channel_id, video_data.video_id):
-                raise PWarning(Boosty.UNAVAILABLE)
-            va = self._download_video(fallback)
-
-        if va.content and self._should_cache_attachment(va):
-            return self._cache_video(
-                str(video_data.channel_id),
-                str(video_data.video_id),
-                video_data.title,
-                self.service.normalize_url(url),
-                va.content,
-            )
-        return MediaServiceResponse(text=video_data.title, attachments=[va], video_title=video_data.title)
+        fallback = self.service.get_http_video_info(url, auth_cookie)
+        if (fallback.channel_id, fallback.video_id) != (video_data.channel_id, video_data.video_id):
+            raise PWarning(Boosty.UNAVAILABLE)
+        return self._download_video(fallback)
 
     def _download_video(self, video_data: VideoData) -> VideoAttachment:
         self.service.set_download_url(video_data, high_res=self.media_keys.high_resolution)

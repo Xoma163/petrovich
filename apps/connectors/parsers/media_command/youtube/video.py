@@ -79,6 +79,7 @@ class YoutubeVideo:
             is_short_video="/shorts/" in url or video_info.get("media_type") == "short",
             extra_data={
                 "source_url": url,
+                "is_short": video_info.get("media_type") == "short",
                 "video_format_id": video["format_id"],
                 "fallback_video_format_ids": self._get_fallback_video_format_ids(video_info, video),
                 "audio_format_id": audio["format_id"] if audio else None,

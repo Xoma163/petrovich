@@ -47,7 +47,7 @@ class TikTok:
     )
 
     @classmethod
-    def _is_short(cls, host, path):
+    def is_short(cls, host, path):
         if host in ("vm.tiktok.com", "vt.tiktok.com"):
             return bool(re.fullmatch(r"/[a-zA-Z0-9_-]+/?", path))
         return bool(re.fullmatch(r"/t/[a-zA-Z0-9_-]+/?", path))
@@ -58,10 +58,10 @@ class TikTok:
         return parts.hostname in cls.HOSTS and bool(
             cls.POST.fullmatch(parts.path)
             or cls.EMBED.fullmatch(parts.path)
-            or cls._is_short(parts.hostname, parts.path)
+            or cls.is_short(parts.hostname, parts.path)
         )
 
-    def _resolve(self, url: str) -> tuple[str, str, str]:
+    def resolve(self, url: str) -> tuple[str, str, str]:
         for _ in range(4):
             parts = urlsplit(url)
             if parts.hostname not in self.HOSTS or parts.scheme not in ("http", "https"):
@@ -75,7 +75,7 @@ class TikTok:
                 return f"https://www.tiktok.com/@{author or '_'}/video/{post_id}", post_id, kind
             if match := self.EMBED.fullmatch(parts.path):
                 return f"https://www.tiktok.com/@_/video/{match[1]}", match[1], "video"
-            if not self._is_short(parts.hostname, parts.path):
+            if not self.is_short(parts.hostname, parts.path):
                 break
             short_url = f"https://{parts.hostname}{parts.path}"
             response = self._request_page(short_url)
@@ -85,7 +85,7 @@ class TikTok:
         raise PWarning(self.INVALID_LINK)
 
     def get_post(self, url: str) -> VideoData | TikTokPhotos:
-        target, post_id, kind = self._resolve(url)
+        target, post_id, kind = self.resolve(url)
         started = monotonic()
         try:
             item, status, cookies = self._extract(target, post_id)

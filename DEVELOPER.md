@@ -732,6 +732,37 @@ When media is saved to disk from an already-populated cache entry, the media com
 cached bytes instead of trying to resolve a fresh downloader/parser result. This matters for privileged
 `save_to_disk` flows because cached media may be the only stable source available by then.
 
+`VideoCache` stores metadata for two independent flows. Migration `0002_private_video_cache`
+keeps existing rows public. Reversing it discards private rows because the old `(channel_id, video_id)`
+constraint cannot represent variants. Delete private entries via the ORM first to remove the files too.
+
+- `MediaService._video_response()` handles public download links for oversized videos and
+  `--cache`. Public files use the existing `FileField` and 30-day retention. New uploads use unique
+  paths so an expired link cannot point at a later upload with the same title. Check Boosty access
+  before calling this method. Do not mix public and private lookups.
+- `MediaService._cached_short()` returns fresh `VideoAttachment` objects for individual TikTok
+  videos, Instagram videos (including Reels) and YouTube Shorts. Reuse lasts 14 days from creation,
+  even across chats. Validate links and sender roles first. Apply captions, sender, reply, spoiler,
+  audio extraction and disk export to the current request, never to the saved response. No reuse
+  for authenticated sources, albums, photos or Highlights. Hits do not revalidate remote access;
+  deleted posts may remain available until expiry.
+
+Keep the cache protocol out of `get_content_by_url()`. `apps/shared/utils/video/video_cache.py`
+owns locking and private file I/O and must not import command code. Read before acquiring the
+Redis lock, then read again under it. The full key includes service, ID and variant (YouTube
+quality/language or Instagram post kind). Ignore tracking parameters; hash opaque share tokens.
+TikTok share redirects use a separate Redis key. Wait up to 30 seconds for a lock with a 300-second
+lease. On lock failure a miss can still download, but must not publish without ownership.
+
+Private MP4s and optional JPEG thumbnails live in `.video-cache/<service>/` outside `MEDIA_ROOT`;
+never serve this directory. The DB row publishes a fresh pair of filenames only after writing.
+Keep CDN URLs, cookies and request headers out of private metadata. Preserve 2 GiB free space.
+`post_delete` removes files after commit, including admin deletions. `crontab_handler` schedules
+`auto_delete` daily at 09:00 Europe/Samara to remove stale rows and abandoned private files.
+The handler checks the previous minute, so a minutely runner dispatches this job at 09:01.
+Search `logs/debug.log` for `video_cache service=<name> result=hit`. Tests must redirect
+`video_cache.ROOT` to a temporary directory, especially before exercising cleanup.
+
 Supported service families discovered in code include:
 
 - YouTube video

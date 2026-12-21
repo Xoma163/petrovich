@@ -203,6 +203,7 @@ class Media(AcceptExtraCommand):
             aa = AudioAttachment()
             aa.title = media_response.video_title
             aa.content = vh.get_audio_track()
+            aa.thumbnail = video.thumbnail
             aa.thumbnail_url = video.thumbnail_url
             media_response.attachments[0] = aa  # noqa
 

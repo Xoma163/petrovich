@@ -39,6 +39,7 @@ class _InstagramHighlightsIE(InstagramStoryIE):
 class InstagramParser:
     BASE_URL = "https://www.instagram.com"
     HIGHLIGHT_PATH = re.compile(r"/stories/highlights/([1-9][0-9]{0,19})/?")
+    SHARE_PATH = re.compile(r"/share/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_-]+/?")
     MEDIA_PATH = re.compile(
         r"/(?:(?!share/)[A-Za-z0-9_.]+/)?(reels?|p|tv)/([A-Za-z0-9_-]+)(?:/embed(?:/captioned)?)?/?"
     )
@@ -60,7 +61,7 @@ class InstagramParser:
         logger = logging.getLogger("bot")
 
         # A share token is not a shortcode. Resolve it without following arbitrary redirects.
-        if re.fullmatch(r"/share/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_-]+/?", path):
+        if self.SHARE_PATH.fullmatch(path):
             for _ in range(2):
                 response = self._request_page(path)
                 if response.status_code == 200:

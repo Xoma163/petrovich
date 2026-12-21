@@ -1,16 +1,23 @@
 import dataclasses
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from hashlib import sha256
 from urllib.parse import unquote
+from uuid import uuid4
 
 from django.core.files.base import ContentFile
+from django.utils import timezone
 
 from apps.bot.core.bot.bot import Bot
 from apps.bot.core.event.event import Event
 from apps.bot.core.messages.attachments.attachment import Attachment
+from apps.bot.core.messages.attachments.photo import PhotoAttachment
+from apps.bot.core.messages.attachments.video import VideoAttachment
 from apps.commands.media_command.models import VideoCache
+from apps.connectors.parsers.media_command.data import VideoData
 from apps.shared.utils.utils import prepare_filename
+from apps.shared.utils.video.video_cache import VideoFiles, VideoKey, cached_download
 from petrovich.settings import PETROVICH_DOMAIN, env
 
 
@@ -23,6 +30,7 @@ class MediaServiceResponse:
     video_title: str | None = None
     need_to_wrap_html_tags: bool = True
     summary_only: bool = False
+    cacheable: bool = True
 
 
 class MediaKeys:
@@ -55,6 +63,8 @@ class MediaKeys:
 
 
 class MediaService:
+    cache_service = ""
+
     def __init__(self, bot: Bot, event: Event, media_keys: MediaKeys, has_command_name: bool):
         self.bot: Bot = bot
         self.event: Event = event
@@ -84,12 +94,77 @@ class MediaService:
         """
         raise NotImplementedError
 
+    def _cached_short(self, key: VideoKey | None, download: Callable[[], MediaServiceResponse]) -> MediaServiceResponse:
+        if key is None:
+            return download()
+        previous_id = None
+
+        def read() -> MediaServiceResponse | None:
+            nonlocal previous_id
+            entry = VideoCache.find_private(key)
+            previous_id = entry.pk if entry else None
+            if not entry or entry.expires_at <= timezone.now():
+                return None
+            return self._read_short(entry)
+
+        return cached_download(key, read, download, lambda result: self._save_short(key, result, previous_id))
+
+    @staticmethod
+    def _read_short(entry: VideoCache) -> MediaServiceResponse:
+        info = entry.metadata
+        content, thumbnail = VideoFiles(entry.service, entry.filename).read(info["checksum"])
+        video = VideoAttachment()
+        video.content = content
+        video.width, video.height, video.duration = info["width"], info["height"], info["duration"]
+        if thumbnail:
+            video.thumbnail = PhotoAttachment()
+            video.thumbnail.content = thumbnail
+        entry.register_hit()
+        return MediaServiceResponse(text=info["text"], video_title=info["title"], attachments=[video])
+
+    @staticmethod
+    def _save_short(key: VideoKey, result: MediaServiceResponse, previous_id: int | None) -> None:
+        if not result.cacheable or not result.attachments or len(result.attachments) != 1:
+            return
+        video = result.attachments[0]
+        if not isinstance(video, VideoAttachment) or not video.content or video.content[4:8] != b"ftyp":
+            return
+        video.set_thumbnail()
+        thumbnail = video.thumbnail.content if video.thumbnail else None
+        metadata = {
+            "text": result.text,
+            "title": result.video_title,
+            "width": video.width,
+            "height": video.height,
+            "duration": video.duration,
+            "checksum": sha256(video.content).hexdigest(),
+        }
+        with VideoFiles.create(key.service, video.content, thumbnail) as files:
+            if files:
+                VideoCache.store_private(key, files.filename, len(video.content), metadata, previous_id)
+
+    def _video_response(
+        self,
+        data: VideoData,
+        url: str,
+        download: Callable[[], VideoAttachment],
+        video_id: str | int | None = None,
+    ) -> MediaServiceResponse:
+        identity = data.video_id if video_id is None else video_id
+        if cached := self._get_cached(data.channel_id, identity, data.title):
+            return cached
+        video = download()
+        if video.content and self._should_cache_attachment(video):
+            return self._cache_video(str(data.channel_id), str(identity), data.title or "", url, video.content)
+        return MediaServiceResponse(text=data.title, attachments=[video], video_title=data.title)
+
     def _get_cached(self, channel_id, video_id, title) -> MediaServiceResponse | None:
         """
         Получение кэшированного видео
         """
         try:
-            cache = VideoCache.objects.get(channel_id=channel_id, video_id=video_id)
+            cache = VideoCache.objects.get(kind=VideoCache.Kind.PUBLIC, channel_id=channel_id, video_id=video_id)
+            cache.register_hit()
             text = self._get_download_cache_text(title, cache.video.url, cache.source_url)
             return MediaServiceResponse(
                 text=text,
@@ -123,13 +198,15 @@ class MediaService:
         filename = prepare_filename(filename)
 
         cache = VideoCache(
+            service=self.cache_service,
+            size_bytes=len(content),
             channel_id=channel_id,
             video_id=video_id,
             filename=filename,
             source_url=source_url,
         )
-        cache.video.save(filename, content=ContentFile(content, name=filename))
-        cache.save()
+        # A link that has expired must never serve another upload with the same title.
+        cache.video.save(f"{uuid4().hex}.mp4", content=ContentFile(content, name=filename))
         text = self._get_download_cache_text(title, cache.video.url, cache.source_url)
         return MediaServiceResponse(
             text=text,

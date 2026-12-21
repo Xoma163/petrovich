@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
@@ -16,6 +18,7 @@ from apps.connectors.parsers.media_command.tiktok import TikTok, TikTokPhotos
 from apps.connectors.utils import get_default_headers
 from apps.shared.exceptions import PSkip, PWarning
 from apps.shared.utils.media_logging import log_media_fallback
+from apps.shared.utils.video.video_cache import VideoKey, resolve_video_link
 
 
 @dataclass
@@ -31,7 +34,18 @@ class TikTokService(MediaService):
 
     def get_content_by_url(self, url: str) -> MediaServiceResponse:
         with ChatActionSender(self.bot, ChatActionEnum.UPLOAD_VIDEO, self.event.peer_id, self.event.message_thread_id):
-            return self._get_content_by_url(url)
+            target, post_id, kind = self._resolve_post(url)
+            if kind == "photo":
+                return self._get_content_by_url(target.replace("/video/", "/photo/"))
+            return self._cached_short(VideoKey("tiktok", post_id), lambda: self._get_content_by_url(target))
+
+    def _resolve_post(self, url: str) -> tuple[str, str, str]:
+        parts = urlsplit(url)
+        if not self.service.is_short(parts.hostname, parts.path):
+            return self.service.resolve(url)
+        token = f"{parts.hostname}{parts.path.rstrip('/')}"
+        key = VideoKey("tiktok", sha256(token.encode()).hexdigest(), "share")
+        return resolve_video_link(key, lambda: self.service.resolve(url))
 
     def _get_content_by_url(self, url: str) -> MediaServiceResponse:
         for attempt in range(3):

@@ -7,6 +7,8 @@ from apps.shared.exceptions import PWarning
 
 
 class VKVideoService(MediaService):
+    cache_service = "vk"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -25,14 +27,9 @@ class VKVideoService(MediaService):
         if not data:
             raise PWarning("Не удалось распознать ссылку VK Видео. Пришлите прямую ссылку на видео")
 
-        if cached := self._get_cached(data.channel_id, data.video_id, data.title):
-            return cached
-
-        va = self.service.download_video(url, data=data, high_res=self.media_keys.high_resolution)
-
-        if self._should_cache_attachment(va):
-            return self._cache_video(data.channel_id, data.video_id, data.title, url, va.content)
-        return MediaServiceResponse(text=data.title, attachments=[va], video_title=data.title)
+        return self._video_response(
+            data, url, lambda: self.service.download_video(url, data=data, high_res=self.media_keys.high_resolution)
+        )
 
     def check_valid_url(self, url: str) -> None:
         self.service.check_url_is_video(url)
