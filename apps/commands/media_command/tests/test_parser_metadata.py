@@ -41,9 +41,9 @@ class ParserMetadataTests(SimpleTestCase):
         for html in pages:
             with self.subTest(html=html), patch(
                 "apps.connectors.parsers.media_command.boosty.requests.get",
-                return_value=Mock(text=html),
+                return_value=Mock(text=html, is_redirect=False),
             ), self.assertRaises(PWarning):
-                Boosty.get_video_info("https://boosty.to/example/posts/test")
+                Boosty.get_http_video_info("https://boosty.to/example/posts/test", None)
 
     def test_coub_missing_or_invalid_metadata_does_not_create_attachment(self):
         bot = Mock()

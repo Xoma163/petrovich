@@ -1,5 +1,5 @@
-import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -15,6 +15,7 @@ from apps.commands.media_command.service import MediaServiceResponse, MediaServi
 from apps.connectors.parsers.media_command.tiktok import TikTok, TikTokPhotos
 from apps.connectors.utils import get_default_headers
 from apps.shared.exceptions import PSkip, PWarning
+from apps.shared.utils.media_logging import log_media_fallback
 
 
 @dataclass
@@ -51,7 +52,9 @@ class TikTokService(MediaService):
             except HTTPError as error:
                 if error.response is None or error.response.status_code != 403 or attempt == 2:
                     raise
-                logging.getLogger("bot").info("TikTok CDN route=refresh reason=http_403")
+                log_media_fallback(
+                    "tiktok", "cdn", "refresh_metadata", "http_403", stage="download", error=error, attempt=attempt + 1
+                )
                 continue
 
             content = va.content
@@ -68,16 +71,17 @@ class TikTokService(MediaService):
         except HTTPError as error:
             if error.response is None or error.response.status_code != 403 or "tt_chain_token" not in cookies:
                 raise
-            logging.getLogger("bot").info("TikTok CDN route=cookie_fallback reason=http_403")
+            log_media_fallback("tiktok", "cdn", "without_cookie", "http_403", stage="download", error=error)
             attachment.download_content(
                 cookies={key: value for key, value in cookies.items() if key != "tt_chain_token"}, headers=headers
             )
 
     def _get_photos(self, post: TikTokPhotos) -> TikTokPhotoResponse:
         with ThreadPoolExecutor(max_workers=4) as pool:
+            downloads = [pool.submit(copy_context().run, self._download_photo, urls) for urls in post.images]
             photos = [
-                self.bot.get_photo_attachment(_bytes=content, filename=f"photo_{i}.jpg", send_chat_action=False)
-                for i, content in enumerate(pool.map(self._download_photo, post.images), 1)
+                self.bot.get_photo_attachment(_bytes=job.result(), filename=f"photo_{i}.jpg", send_chat_action=False)
+                for i, job in enumerate(downloads, 1)
             ]
         return TikTokPhotoResponse(attachments=photos, audio=self._get_music(post))
 
@@ -97,22 +101,34 @@ class TikTokService(MediaService):
 
     @classmethod
     def _download_photo(cls, urls: list[str]) -> bytes:
-        for index, url in enumerate(urls):
-            if index:
-                logging.getLogger("bot").info("TikTok CDN route=photo_fallback reason=unusable_image")
+        for index, url in enumerate(urls, 1):
+            failure = None
             try:
                 content = cls._download_file(url, 10 * 1024 * 1024)
                 with Image.open(BytesIO(content)) as image:
                     if image.width * image.height > 25_000_000:
-                        continue
-                    image.load()
-                    if image.format == "JPEG":
-                        return content
-                    output = BytesIO()
-                    image.convert("RGB").save(output, format="JPEG", quality=95)
-                    return output.getvalue()
-            except OSError, EOFError, ValueError, Image.DecompressionBombError:
-                continue
+                        reason = "image_too_large"
+                    else:
+                        image.load()
+                        if image.format == "JPEG":
+                            return content
+                        output = BytesIO()
+                        image.convert("RGB").save(output, format="JPEG", quality=95)
+                        return output.getvalue()
+            except (OSError, EOFError, ValueError, Image.DecompressionBombError) as error:
+                reason = "download_failed" if isinstance(error, requests.RequestException) else "invalid_image"
+                failure = error
+            if index < len(urls):
+                log_media_fallback(
+                    "tiktok",
+                    "cdn",
+                    "next_image_url",
+                    reason,
+                    stage="download",
+                    kind="photo",
+                    error=failure,
+                    attempt=index,
+                )
         raise PWarning("Не удалось скачать все фотографии TikTok. Попробуйте позже")
 
     def _get_music(self, post: TikTokPhotos) -> AudioAttachment | None:
@@ -120,8 +136,10 @@ class TikTokService(MediaService):
             return None
         try:
             content = self._download_file(post.audio_url, 20 * 1024 * 1024)
-        except requests.RequestException:
-            logging.getLogger("bot").info("TikTok audio skipped reason=download_failed")
+        except requests.RequestException as error:
+            log_media_fallback(
+                "tiktok", "cdn", "photos_only", "download_failed", stage="download", kind="audio", error=error
+            )
             return None
         # TikTok also serves ID3-tagged MP3 files with a video/mp4 Content-Type.
         # Match MP4 handler types, not arbitrary occurrences of "vide" in audio data.
@@ -131,7 +149,7 @@ class TikTokService(MediaService):
         elif content[4:8] == b"ftyp" and handler + b"soun" in content and handler + b"vide" not in content:
             ext = "m4a"
         else:
-            logging.getLogger("bot").info("TikTok audio skipped reason=invalid_content")
+            log_media_fallback("tiktok", "cdn", "photos_only", "invalid_audio", stage="download", kind="audio")
             return None
         return self.bot.get_audio_attachment(
             _bytes=content, filename=f"tiktok.{ext}", title=post.title, artist=post.artist, send_chat_action=False

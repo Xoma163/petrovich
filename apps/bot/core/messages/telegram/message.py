@@ -1,9 +1,41 @@
+import json
+import re
+from urllib.parse import quote
+
 from apps.bot.core.messages.message import Message
 from petrovich.settings import env
 
 
 class TgMessage(Message):
     MENTION = env.str("TG_BOT_LOGIN")
+    boosty_auth: str | None = None
+
+    @staticmethod
+    def split_boosty_auth(text: str) -> tuple[str, str | None]:
+        # A pasted auth cookie is normally URL-encoded JSON on its own line.
+        # Never interpret a link's query string as a cookie.
+        pattern = r"(?<!\S)(?:auth=)?(%7B\S+|\{)"
+        cookie = None
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            value = match[1].rstrip(";")
+            end = match.end()
+            if value == "{":
+                try:
+                    _, end = json.JSONDecoder().raw_decode(match.string, match.start(1))
+                except ValueError:
+                    # A malformed paste can still contain secrets.
+                    tail = match.string[match.start() :]
+                    if "accesstoken" in tail.lower() or "refreshtoken" in tail.lower():
+                        text = text.replace(tail, "").strip()
+                    continue
+                value = match.string[match.start(1) : end]
+            if "accesstoken" not in value.lower() and "refreshtoken" not in value.lower():
+                continue
+            if match.string[end : end + 1] == ";":
+                end += 1
+            text = text.replace(match.string[match.start() : end], "").strip()
+            cookie = quote(value, safe="") if value.startswith("{") else value
+        return text, cookie
 
     def __init__(self, raw_str=None, _id=None, entities=None, quote=None):
         self._mention_entities = []

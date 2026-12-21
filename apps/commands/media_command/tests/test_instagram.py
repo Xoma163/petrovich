@@ -154,7 +154,9 @@ class InstagramParserTests(SimpleTestCase):
         with self.assertLogs("bot", "INFO") as logs:
             data = InstagramParser().get_data("https://instagram.com/reels/wanted/?igsh=private")
         self.assertEqual(len(logs.records), 1)
-        self.assertRegex(logs.output[0], r"route=requests_fallback kind=reels reason=extractor_error yt_dlp_ms=\d+$")
+        self.assertIn("ERROR:bot:media_fallback service=instagram stage=metadata source=yt_dlp", logs.output[0])
+        self.assertIn("target=requests kind=reels reason=extractor_error error=ExtractorError", logs.output[0])
+        self.assertRegex(logs.output[0], r"elapsed_ms=\d+$")
         self.assertNotIn("private", str(logs.output))
         self.assertNotIn("wanted", str(logs.output))
         self.assertEqual(data.items[0].download_url, "https://example.com/wanted.mp4")
@@ -183,14 +185,14 @@ class InstagramParserTests(SimpleTestCase):
         self.http.return_value = Mock(status_code=200, content=self.post_page(**self.photo))
         for fields, reason in (
             ({"carousel_media": [self.video, {}]}, "incomplete_media"),
-            ({"carousel_media": [self.video], "carousel_media_count": 2}, "incomplete_media"),
+            ({"carousel_media": [self.video], "carousel_media_count": 2}, "item_count_mismatch"),
             ({"carousel_media": [self.video, {"video_duration": 3, **self.photo}]}, "incomplete_media"),
             ({"media_type": 2, **self.photo}, "incomplete_media"),
-            ({"media_type": 8, **self.photo}, "incomplete_media"),
+            ({"media_type": 8, **self.photo}, "missing_carousel"),
             ({"code": "other", **self.video}, "shortcode_mismatch"),
             ({"video_versions": [{"url": "http://example.com/video.mp4"}]}, "invalid_url"),
             ({"video_versions": [{}]}, "invalid_url"),
-            ({"video_versions": 1}, "unusable_payload"),
+            ({"video_versions": 1}, "invalid_media_fields"),
         ):
             with self.subTest(reason=reason):
                 self.http.reset_mock()
@@ -199,7 +201,7 @@ class InstagramParserTests(SimpleTestCase):
                     result = InstagramParser().get_data(url)
                 self.http.assert_called_once()
                 self.assertEqual([item.content_type for item in result.items], ["image"])
-                self.assertIn(f"route=requests_fallback kind=p reason={reason} yt_dlp_ms=", logs.output[0])
+                self.assertIn(f"target=requests kind=p reason={reason} ", logs.output[0])
                 self.assertNotIn("private", str(logs.output))
                 self.assertNotIn("wanted", str(logs.output))
 
@@ -232,7 +234,7 @@ class InstagramParserTests(SimpleTestCase):
         self.extract.assert_not_called()
         self.http.assert_called_once()
         self.assertEqual(data.items[0].download_url, "https://example.com/photo.jpg")
-        self.assertIn("route=requests_fallback kind=share", logs.output[0])
+        self.assertIn("INFO:bot:Instagram metadata route=requests kind=share", logs.output[0])
         self.assertNotIn("private", str(logs.output))
 
     def test_share_page_uses_canonical_code_to_select_reel(self):
@@ -281,7 +283,7 @@ class InstagramParserTests(SimpleTestCase):
                 self.http.return_value = Mock(status_code=200, content=page)
                 with self.assertLogs("bot", "INFO") as logs, self.assertRaises(PWarning):
                     InstagramParser().get_data("https://instagram.com/p/wanted/")
-                self.assertIn("route=requests_fallback", logs.output[0])
+                self.assertIn("target=requests", logs.output[0])
 
     def test_logged_out_feed_selects_requested_reel_not_recommendation(self):
         page = self.reels_feed_page(["recommended", "Dfe4_bAAFJN", "another"])
@@ -341,7 +343,9 @@ class InstagramParserTests(SimpleTestCase):
         with self.assertLogs("bot", "WARNING") as logs, self.assertRaisesMessage(PWarning, "Instagram требует входа"):
             InstagramParser().get_data("https://www.instagram.com/reel/example/")
         self.http.assert_called_once()
-        self.assertEqual(logs.output, ["WARNING:bot:Instagram redirected to login"])
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("target=requests kind=reel reason=missing_media", logs.output[0])
+        self.assertEqual(logs.output[1], "WARNING:bot:Instagram redirected to login")
 
     def test_known_gates_do_not_retry(self):
         for page, message in (

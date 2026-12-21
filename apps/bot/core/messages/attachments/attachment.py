@@ -154,6 +154,9 @@ class Attachment:
         """
         dict_self = copy.copy(self.__dict__)
         ignore_fields = ["private_download_url", "content", "thumbnail_bytes"]
+        thumbnail_url = dict_self.get("thumbnail_url")
+        if isinstance(thumbnail_url, str) and "?" in thumbnail_url:
+            ignore_fields.append("thumbnail_url")
         for ignore_field in ignore_fields:
             if ignore_field not in dict_self:
                 continue

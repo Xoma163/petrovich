@@ -27,6 +27,7 @@ from apps.commands.media_command.services.youtube_video import YoutubeVideoServi
 from apps.shared.exceptions import PWarning
 from apps.shared.utils.markdown import markdown_wrap_symbols
 from apps.shared.utils.media_errors import media_request_errors
+from apps.shared.utils.media_logging import media_log_filter
 from apps.shared.utils.utils import get_urls_from_text, get_flat_list
 from apps.shared.utils.video.video_handler import VideoHandler
 
@@ -173,7 +174,7 @@ class Media(AcceptExtraCommand):
         service.check_sender_role()
         service.check_valid_url(chosen_url)
 
-        with media_request_errors():
+        with media_log_filter.set(self.event.log_filter), media_request_errors():
             media_response = service.get_content_by_url(chosen_url)
 
         if media_response.summary_only:

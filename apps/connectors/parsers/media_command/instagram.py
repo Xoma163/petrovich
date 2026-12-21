@@ -11,6 +11,7 @@ from yt_dlp.extractor.instagram import InstagramIE, InstagramStoryIE
 
 from apps.connectors.utils import get_default_headers
 from apps.shared.exceptions import PWarning, PError
+from apps.shared.utils.media_logging import log_media_fallback
 from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
 
 
@@ -63,7 +64,7 @@ class InstagramParser:
             for _ in range(2):
                 response = self._request_page(path)
                 if response.status_code == 200:
-                    logger.info("Instagram metadata route=requests_fallback kind=share reason=share_page")
+                    logger.info("Instagram metadata route=requests kind=share reason=share_page")
                     kind = "reel" if path.startswith(("/share/reel/", "/share/reels/")) else "share"
                     return self._parse_page(response.content, None, kind)
                 redirect = self._redirect_path(response)
@@ -84,16 +85,15 @@ class InstagramParser:
             raise PWarning("Пришлите ссылку на публикацию, Reels или «Актуальное» в Instagram")
 
         started = monotonic()
-        data, reason = self._try_yt_dlp(self.BASE_URL + path, shortcode, kind)
-        logger.info(
-            "Instagram metadata route=%s kind=%s reason=%s yt_dlp_ms=%d",
-            "yt_dlp" if data else "requests_fallback",
-            kind,
-            reason,
-            round((monotonic() - started) * 1000),
-        )
+        data, reason, error = self._try_yt_dlp(self.BASE_URL + path, shortcode, kind)
         if data:
+            logger.info(
+                "Instagram metadata route=yt_dlp kind=%s reason=ok yt_dlp_ms=%d",
+                kind,
+                round((monotonic() - started) * 1000),
+            )
             return data
+        log_media_fallback("instagram", "yt_dlp", "requests", reason, kind=kind, error=error, started=started)
         try:
             return self._get_http_media(path, shortcode, kind)
         except PWarning as error:
@@ -101,7 +101,7 @@ class InstagramParser:
                 raise PWarning(self.RESTRICTIONS[reason]) from error
             raise
 
-    def _try_yt_dlp(self, url, shortcode, kind) -> tuple[InstagramAPIData | None, str]:
+    def _try_yt_dlp(self, url, shortcode, kind) -> tuple[InstagramAPIData | None, str, Exception | None]:
         params = YtDlpVideoDownloader._prepare_ydl_params(
             {
                 "ignore_no_formats_error": True,  # Photo-only posts have no video formats.
@@ -121,18 +121,18 @@ class InstagramParser:
         except yt_dlp.utils.YoutubeDLError as error:
             message = str(error)
             if self._has_age_restriction(message) or "age-restricted" in message.lower():
-                return None, "age_restricted"
+                return None, "age_restricted", error
             if (
                 "redirected to the login page" in message
                 or "only available for registered users" in message
                 or "You need to log in to access this content" in message
             ):
-                return None, "login_required"
+                return None, "login_required", error
             if "Restricted Video" in message or self.INAPPROPRIATE_CONTENT in message:
-                return None, "restricted"
-            return None, "extractor_error"
-        except OSError, ValueError, KeyError, TypeError, IndexError, AttributeError:
-            return None, "extraction_failed"
+                return None, "restricted", error
+            return None, "extractor_error", error
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            return None, "extraction_failed", error
         return self._checked_media(media, shortcode, kind in ("reel", "reels"))
 
     def _get_http_media(self, path: str, shortcode: str, kind: str) -> InstagramAPIData:
@@ -219,14 +219,14 @@ class InstagramParser:
                     shortcode = match[2]
                     is_reel = is_reel or match[1] in ("reel", "reels")
             for media in self._iter_media(scripts, shortcode):
-                data, _ = self._checked_media(media, shortcode, is_reel)
+                data, _, _ = self._checked_media(media, shortcode, is_reel)
                 if data:
                     return data
             media = self.get_media_by_parse_json(page, shortcode=shortcode)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             raise PWarning(self.UNAVAILABLE) from error
 
-        data, _ = self._checked_media(media, shortcode, is_reel)
+        data, _, _ = self._checked_media(media, shortcode, is_reel)
         if not data:
             raise PWarning(self.NO_MEDIA)
         return data
@@ -256,56 +256,62 @@ class InstagramParser:
         for group in groups:
             if group.get("media_count", total) != total:
                 raise PWarning(self.NO_MEDIA)
-            data, _ = self._checked_highlight(group, highlight_id)
+            data, _, _ = self._checked_highlight(group, highlight_id)
             if data and len(data.items) == total:
                 matches[tuple(str(item["pk"]) for item in group["items"])] = data
         if len(matches) != 1:
             raise PWarning(self.NO_MEDIA)
         return next(iter(matches.values()))
 
-    def _checked_highlight(self, group, highlight_id: str) -> tuple[InstagramAPIData | None, str]:
-        if not isinstance(group, dict) or group.get("id") != f"highlight:{highlight_id}":
-            return None, "highlight_mismatch"
+    def _checked_highlight(self, group, highlight_id: str) -> tuple[InstagramAPIData | None, str, Exception | None]:
+        if not isinstance(group, dict):
+            return None, "missing_highlight", None
+        if group.get("id") != f"highlight:{highlight_id}":
+            return None, "highlight_mismatch", None
         items = group.get("items")
-        if not isinstance(items, list) or not items or group.get("media_count", len(items)) != len(items):
-            return None, "incomplete_media"
+        if not isinstance(items, list) or not items:
+            return None, "missing_items", None
+        if group.get("media_count", len(items)) != len(items):
+            return None, "item_count_mismatch", None
         try:
             ids = [str(item.get("pk") or "") for item in items]
             if not all(ids) or len(set(ids)) != len(items):
-                return None, "incomplete_media"
+                return None, "invalid_item_ids", None
             if "media_ids" in group and ids != [str(pk) for pk in group["media_ids"]]:
-                return None, "incomplete_media"
+                return None, "item_order_mismatch", None
             data = self._parse_items(items)
-        except ValueError:
-            return None, "invalid_url"
-        except KeyError, TypeError, AttributeError:
-            return None, "unusable_payload"
+        except ValueError as error:
+            return None, "invalid_url", error
+        except (KeyError, TypeError, AttributeError) as error:
+            return None, "invalid_media_fields", error
         if len(data.items) != len(items):
-            return None, "incomplete_media"
+            return None, "incomplete_media", None
         data.is_highlight = True
-        return data, "ok"
+        return data, "ok", None
 
-    def _checked_media(self, media, shortcode, is_reel) -> tuple[InstagramAPIData | None, str]:
+    def _checked_media(self, media, shortcode, is_reel) -> tuple[InstagramAPIData | None, str, Exception | None]:
         if not isinstance(media, dict):
-            return None, "unusable_payload"
+            return None, "missing_media", None
         try:
             if not media.get("code") or (shortcode and media["code"] != shortcode):
-                return None, "shortcode_mismatch"
+                return None, "shortcode_mismatch", None
             carousel = media.get("carousel_media")
             if (is_reel or self._is_reels_media(media)) and (not media.get("video_versions") or carousel):
-                return None, "unexpected_reel"
+                return None, "unexpected_reel", None
             if (media.get("media_type") == 8 or media.get("product_type") == "carousel_container") and not carousel:
-                return None, "incomplete_media"
+                return None, "missing_carousel", None
             data = self._parse_media(media, skip_caption=is_reel)
             expected = len(carousel) if carousel else 1
             declared = media.get("carousel_media_count")
-            if not data.items or len(data.items) != expected or (declared and declared != expected):
-                return None, "incomplete_media"
-            return data, "ok"
-        except ValueError:
-            return None, "invalid_url"
-        except KeyError, TypeError, IndexError, AttributeError:
-            return None, "unusable_payload"
+            if declared and declared != expected:
+                return None, "item_count_mismatch", None
+            if not data.items or len(data.items) != expected:
+                return None, "incomplete_media", None
+            return data, "ok", None
+        except ValueError as error:
+            return None, "invalid_url", error
+        except (KeyError, TypeError, IndexError, AttributeError) as error:
+            return None, "invalid_media_fields", error
 
     def _has_age_restriction(self, page_source):
         return any(

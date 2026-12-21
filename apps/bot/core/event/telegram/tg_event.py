@@ -234,11 +234,22 @@ class TgEvent(Event):
         if payload_message_text:
             message_text = payload_message_text
 
+        auth_cookie = None
+        if message_text and "token" in message_text.lower():
+            reply = message.get("reply_to_message") or {}
+            source = reply.get("text") or reply.get("caption") or ""
+            if "boosty.to/" in message_text.lower() or "boosty.to/" in source.lower():
+                # The raw update is cached and logged before/after command handling.
+                clean_text, auth_cookie = TgMessage.split_boosty_auth(message_text)
+                if clean_text != message_text:
+                    message_text = clean_text
+                    message["caption" if "caption" in message else "text"] = message_text
         if message_text:
             self.setup_link(message_text)
 
         entities = message.get("entities") or message.get("caption_entities")
         self.message = TgMessage(message_text, message.get("message_id"), entities, quote=message.get("quote"))
+        self.message.boosty_auth = auth_cookie
 
     def setup_photo(self, photo_event):
         tg_photo = PhotoAttachment()

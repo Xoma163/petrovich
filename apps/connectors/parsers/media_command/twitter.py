@@ -4,7 +4,15 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from apps.shared.exceptions import PWarning
-from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
+from apps.shared.utils.media_logging import log_media_fallback
+from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader, _NothingLogger
+
+
+class _TwitterLogger(_NothingLogger):
+    def warning(self, msg):
+        # TwitterIE catches HTTP 429 internally. Do not forward arbitrary yt-dlp diagnostics.
+        if "Rate-limit exceeded; falling back to syndication endpoint" in msg:
+            log_media_fallback("twitter", "yt_dlp", "syndication", "http_429", kind="post")
 
 
 class TwitterAPIResponseItem:
@@ -51,7 +59,9 @@ class Twitter:
     @staticmethod
     def _get_status(tweet_id: str) -> dict:
         # extract_info() drops photos, flattens line breaks and can follow links in text-only posts.
-        params = YtDlpVideoDownloader._prepare_ydl_params({"socket_timeout": 20, "cachedir": False})
+        params = YtDlpVideoDownloader._prepare_ydl_params(
+            {"socket_timeout": 20, "cachedir": False, "logger": _TwitterLogger()}
+        )
         with yt_dlp.YoutubeDL(params) as ydl:
             extractor = ydl.get_info_extractor("Twitter")
             extractor.initialize()

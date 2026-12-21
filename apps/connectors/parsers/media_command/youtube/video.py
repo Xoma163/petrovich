@@ -10,6 +10,7 @@ import yt_dlp
 from apps.bot.core.messages.attachments.video import VideoAttachment
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.shared.exceptions import PWarning
+from apps.shared.utils.media_logging import log_media_fallback
 from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
 
 
@@ -101,7 +102,16 @@ class YoutubeVideo:
         except PWarning as error:
             if not self._is_unavailable_format(error):
                 raise
-            for fallback_id in data.extra_data.get("fallback_video_format_ids", [])[:2]:
+            for attempt, fallback_id in enumerate(data.extra_data.get("fallback_video_format_ids", [])[:2], 1):
+                log_media_fallback(
+                    "youtube",
+                    "yt_dlp",
+                    "alternate_format",
+                    "format_unavailable",
+                    stage="download",
+                    error=error,
+                    attempt=attempt,
+                )
                 fallback_format = fallback_id
                 if audio_format_id:
                     fallback_format = f"{fallback_id}+{audio_format_id}/best[ext=mp4][vcodec!=none][acodec!=none]"
@@ -379,6 +389,7 @@ class YoutubeVideo:
             ]
             if not progressive_formats:
                 raise PWarning("Не получилось найти аудиодорожку")
+            log_media_fallback("youtube", "split_streams", "progressive_mp4", "missing_audio_stream", stage="format")
             video_formats = sorted(progressive_formats, key=self._filesize_key, reverse=True)
         else:
             video_formats = list(

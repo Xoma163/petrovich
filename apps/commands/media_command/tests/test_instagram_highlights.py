@@ -107,7 +107,7 @@ class InstagramHighlightsTests(SimpleTestCase):
         self.assertEqual(self.http.call_args.args, (self.url,))
         self.assertFalse(self.http.call_args.kwargs["allow_redirects"])
         self.assertEqual(len(logs.records), 1)
-        self.assertIn("route=requests_fallback kind=highlights reason=extractor_error", logs.output[0])
+        self.assertIn("target=requests kind=highlights reason=extractor_error", logs.output[0])
         self.assertNotIn("123456", logs.output[0])
         self.assertNotIn("private", logs.output[0])
 

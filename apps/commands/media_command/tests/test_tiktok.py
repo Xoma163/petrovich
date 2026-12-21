@@ -117,7 +117,9 @@ class TikTokTests(SimpleTestCase):
                     self.assertEqual(url, self.video_url)
                     self.assertFalse(kwargs["allow_redirects"])
                     self.assertEqual(len(logs.records), 1)
-                    self.assertIn("route=requests_fallback kind=photo reason=extractor_error", logs.output[0])
+                    self.assertIn(
+                        "target=requests kind=photo reason=extractor_error error=ExtractorError", logs.output[0]
+                    )
                     self.assertNotIn("private", logs.output[0])
                     self.assertNotIn("author", logs.output[0])
                     return self.page({**self.post, "id": post_id})
@@ -131,21 +133,21 @@ class TikTokTests(SimpleTestCase):
                     self.assertEqual(data.images, [[self.first], [self.second]])
 
     def test_incomplete_or_wrong_post_falls_back_without_losing_slides(self):
-        for item in (
-            {**self.post, "id": "456"},
-            {"id": "123", "video": {"playAddr": self.play}},
-            {
-                "id": "123",
-                "imagePost": {"images": [self.post["imagePost"]["images"][0], {"imageURL": {"urlList": []}}]},
-            },
-            {"id": "123", "imagePost": {"images": [{"imageURL": {"urlList": ["https://unrelated.example/file"]}}]}},
+        first = self.post["imagePost"]["images"][0]
+        empty: dict = {"imageURL": {"urlList": []}}
+        unsafe = {"imageURL": {"urlList": ["https://unrelated.example/file"]}}
+        for item, reason in (
+            ({**self.post, "id": "456"}, "post_id_mismatch"),
+            ({"id": "123", "video": {"playAddr": self.play}}, "missing_slides"),
+            ({"id": "123", "imagePost": {"images": [first, empty]}}, "missing_image_url"),
+            ({"id": "123", "imagePost": {"images": [unsafe]}}, "missing_image_url"),
         ):
             with self.subTest(item=item), self.assertLogs("bot", "INFO") as logs:
                 self.extract.return_value = (item, 0)
                 self.http.side_effect = [self.page(self.post)]
                 data = TikTok().get_post(self.photo_url)
                 self.assertEqual(data.images, [[self.first], [self.second]])
-                self.assertIn("route=requests_fallback kind=photo reason=unusable_payload", logs.output[0])
+                self.assertIn(f"target=requests kind=photo reason={reason}", logs.output[0])
 
     def test_video_fallback_keeps_cookies_and_headers(self):
         self.extract.return_value = (None, 0)
@@ -180,7 +182,12 @@ class TikTokTests(SimpleTestCase):
         video.download_content.side_effect = [requests.HTTPError(response=forbidden), b"video"]
         with self.assertLogs("bot", "INFO") as logs:
             TikTokService._download_video(video, {"tt_chain_token": "private"}, {})
-        self.assertEqual(logs.output, ["INFO:bot:TikTok CDN route=cookie_fallback reason=http_403"])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(
+            "ERROR:bot:media_fallback service=tiktok stage=download source=cdn target=without_cookie", logs.output[0]
+        )
+        self.assertIn("reason=http_403 error=HTTPError detail=http_403 http_status=403", logs.output[0])
+        self.assertNotIn("private", logs.output[0])
 
     @staticmethod
     def jpeg(color):
@@ -275,7 +282,10 @@ class TikTokTests(SimpleTestCase):
             files = {self.first + "?private": requests.Timeout(), self.first: first, self.second: second}
             response = self.run_media(files)
         self.assertEqual([p.content for p in response.messages[0].attachments], [first, second])
-        self.assertIn("route=photo_fallback", str(logs.output))
+        self.assertIn(
+            "target=next_image_url kind=photo reason=download_failed error=Timeout detail=timeout", logs.output[-1]
+        )
+        self.assertEqual(vars(logs.records[-1])["log_filter"]["message_id"], 45)
         self.assertNotIn("private", str(logs.output))
 
     def test_failed_delivery_preserves_original(self):

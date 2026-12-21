@@ -13,6 +13,7 @@ from yt_dlp.extractor.tiktok import TikTokIE
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.connectors.utils import get_default_headers
 from apps.shared.exceptions import PWarning
+from apps.shared.utils.media_logging import InvalidMedia, log_media_fallback
 from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
 
 
@@ -89,23 +90,23 @@ class TikTok:
         try:
             item, status, cookies = self._extract(target, post_id)
             data = self._parse(item, status, cookies, post_id, kind)
-            reason = "ok" if data else "unusable_payload"
         except yt_dlp.utils.YoutubeDLError as error:
             message = str(error).lower()
             if "log in for access" in message or "requiring login" in message:
                 raise PWarning(self.LOGIN) from error
-            data, reason = None, "extractor_error"
-        except OSError, ValueError, KeyError, TypeError, IndexError, AttributeError:
-            data, reason = None, "extraction_failed"
-
-        logging.getLogger("bot").info(
-            "TikTok metadata route=%s kind=%s reason=%s yt_dlp_ms=%d",
-            "yt_dlp" if data else "requests_fallback",
-            kind,
-            reason,
-            round((monotonic() - started) * 1000),
-        )
-        if data:
+            log_media_fallback(
+                "tiktok", "yt_dlp", "requests", "extractor_error", kind=kind, error=error, started=started
+            )
+        except (InvalidMedia, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            log_media_fallback(
+                "tiktok", "yt_dlp", "requests", "invalid_metadata", kind=kind, error=error, started=started
+            )
+        else:
+            logging.getLogger("bot").info(
+                "TikTok metadata route=yt_dlp kind=%s reason=ok yt_dlp_ms=%d",
+                kind,
+                round((monotonic() - started) * 1000),
+            )
             return data
 
         response = self._request_page(target)
@@ -125,8 +126,6 @@ class TikTok:
             data = self._parse(item, detail.get("statusCode", 0), response.cookies.get_dict(), post_id, kind)
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             raise PWarning(self.UNAVAILABLE) from error
-        if not data:
-            raise PWarning(self.UNAVAILABLE)
         return data
 
     @staticmethod
@@ -194,26 +193,31 @@ class TikTok:
         return None
 
     @classmethod
-    def _parse(cls, item, status, cookies, post_id, kind) -> VideoData | TikTokPhotos | None:
+    def _parse(cls, item, status, cookies, post_id, kind) -> VideoData | TikTokPhotos:
         if status == 10231:
             raise PWarning("TikTok сообщает, что публикация недоступна в регионе сервера")
         if status in (10216, 10222):
             raise PWarning(cls.LOGIN)
-        if status or not isinstance(item, dict) or str(item.get("id")) != post_id:
-            return None
+        if status:
+            code = str(status) if isinstance(status, int) and 0 < status <= 99999 else "unknown"
+            raise InvalidMedia(f"tiktok_status_{code}", cls.UNAVAILABLE)
+        if not isinstance(item, dict):
+            raise InvalidMedia("missing_post", cls.UNAVAILABLE)
+        if str(item.get("id")) != post_id:
+            raise InvalidMedia("post_id_mismatch", cls.UNAVAILABLE)
         video = item.get("video") or {}
         if item.get("isContentClassified") and not video:
             raise PWarning(cls.LOGIN)
         if kind == "photo" or item.get("imagePost"):
             images = (item.get("imagePost") or {}).get("images")
             if not isinstance(images, list) or not images:
-                return None
+                raise InvalidMedia("missing_slides", cls.UNAVAILABLE)
             slides = []
             for image in images:
                 urls = image["imageURL"]["urlList"]
                 candidates = [url for u in urls if (url := cls._media_url(u))] if isinstance(urls, list) else []
                 if not candidates:
-                    return None
+                    raise InvalidMedia("missing_image_url", cls.UNAVAILABLE)
                 slides.append(candidates)
             music = item.get("music")
             if not isinstance(music, dict):
@@ -227,7 +231,7 @@ class TikTok:
 
         video_url = cls._video_url(video)
         if not video_url:
-            return None
+            raise InvalidMedia("missing_video_url", cls.UNAVAILABLE)
         headers = {
             **get_default_headers(),
             "range": "bytes=0-",

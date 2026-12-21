@@ -4,6 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from apps.shared.exceptions import PWarning
+from apps.shared.utils.media_logging import log_media_fallback
 from apps.shared.utils.utils import get_url_file_ext
 
 
@@ -42,14 +43,18 @@ class Pinterest:
         caption = None
         image_url = None
         snippet = bs4.find("script", {"data-test-id": "leaf-snippet"})
+        failure = None
         if snippet is not None:
             try:
                 image_data = json.loads(snippet.text)
                 caption = image_data["headline"]
                 image_url = image_data["image"]
-            except (json.JSONDecodeError, KeyError, TypeError):
+            except (json.JSONDecodeError, KeyError, TypeError) as error:
                 caption = None
+                failure = error
         if not isinstance(image_url, str) or not image_url:
+            reason = "missing_snippet" if snippet is None else "invalid_snippet"
+            log_media_fallback("pinterest", "leaf_snippet", "og_image", reason, kind="photo", error=failure)
             image = bs4.find("meta", {"name": "og:image"})
             image_url = image.get("content") if image is not None else None
         if not image_url:

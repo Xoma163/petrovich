@@ -565,10 +565,8 @@ What it does:
   `xig_logged_out_reels_feed` in nested page JSON. Match the requested Reel rather than a recommendation.
   Do not follow arbitrary redirects. Retry timeouts only (four attempts per page, five-second socket
   timeout); report login redirects, age gates, `gating_ruling` and rate limits without retrying.
-  Search `logs/debug.log` for `Instagram metadata route=requests_fallback`. The INFO record is written
-  before parsing the fallback, even if it fails. It contains the link kind, a fixed reason and, when
-  attempted, elapsed `yt_dlp_ms`. Successful primary extraction logs `route=yt_dlp`. Never log the
-  URL, shortcode, share token, page contents or extractor exception text in these records.
+  Search for `media_fallback service=instagram`. Successful primary extraction logs `route=yt_dlp`.
+  A `/share/` page serving HTML directly is a normal `INFO` route, not a failed extraction.
   These records describe metadata routing, not CDN downloads or Telegram delivery.
 - chooses a service implementation by hostname
 - downloads or extracts content
@@ -577,6 +575,19 @@ What it does:
 - may persist content to disk for admins
 - reposts content back into Telegram
 - may delete the original user message after successful repost
+
+Use `apps/shared/utils/media_logging.py::log_media_fallback()` immediately before switching to an
+alternative after failure, not on every retry or successful first choice. One `ERROR` record reaches
+both `logs/debug.log` and `logs/error.log`, even if the fallback later succeeds. Search for
+`media_fallback service=<name>` (`instagram`, `tiktok`, `boosty`, `twitch_clips`, `twitter`,
+`youtube`, `pinterest`). This reports the failed primary step, not the result of Telegram delivery.
+`stage`, `source`, `target`, `kind` and `reason` identify the transition. `error` lists exception
+types, `detail` is a recognized error category, `http_status` is the HTTP code, `site` is the
+failure function and line, `attempt` counts alternatives and `elapsed_ms` is the measured time
+when available. `-` means unavailable. Use fixed labels only: never pass exception text, URLs,
+post IDs, cookies, headers or payloads. Do not use `exc_info` for these events.
+The `/медиа` scope supplies the existing `log_filter` for `/логи`; propagate that context when
+submitting photo downloads to worker threads. A direct parser call outside that scope has no filter.
 
 Attachment HTTP downloads retry transient Requests failures, including truncated responses reported as
 `ChunkedEncodingError`, before surfacing an error. This applies to Instagram CDN video downloads and other direct
@@ -591,9 +602,9 @@ TikTok uses `TikTokIE._extract_web_data_and_status()` from `yt-dlp` without Sele
 internal method on upgrades: normal extraction discards carousel photos and returns only audio.
 Resolve short links with Requests, following only recognized TikTok paths. For `/@user/photo/ID`
 as well as `/@user/video/ID`, read the `/video/ID` page for the same author and verify the post ID.
-When extraction fails or returns unusable data, log `TikTok metadata route=requests_fallback`
+When extraction fails or returns unusable data, log `media_fallback service=tiktok stage=metadata`
 before reading `__UNIVERSAL_DATA_FOR_REHYDRATION__` via Requests. Both routes use the same
-validation. Log only the route, kind, fixed reason and elapsed time, not URLs, cookies or exceptions.
+validation. Do not log URLs, cookies or exception text.
 Known regional and login restrictions do not trigger retries.
 
 For TikTok photo posts, download and validate all slides in `imagePost.images` order before sending
@@ -614,8 +625,9 @@ complete MP4 with HTTP 206. Do not remove the token
 unconditionally. The attachment's existing Requests retry still handles each cookie/URL
 combination; this fallback is limited to HTTP 403 from the video download, not parser/page
 errors or other HTTP statuses. Exhausted attempts retain the HTTP error for
-`media_request_errors()` to translate. Search for `TikTok CDN route=` to distinguish cookie retries,
-metadata refreshes and retries with another image URL from metadata fallback.
+`media_request_errors()` to translate. Search for `media_fallback service=tiktok stage=download`
+to distinguish cookie retries, metadata refreshes, alternate image URLs and failed optional audio
+from metadata fallback. A post with no music is not a download failure.
 
 X/Twitter uses the installed `yt-dlp` Twitter extractor without Selenium (issue #1130).
 Direct `tweet-result` requests started returning HTTP 403 for public posts in December 2026.
@@ -623,6 +635,18 @@ Direct `tweet-result` requests started returning HTTP 403 for public posts in De
 normal `extract_info()` drops photos, flattens line breaks and may follow a link in a text-only post.
 Recheck this method when upgrading `yt-dlp`. Match the requested post ID, preserve attachment order
 and use only the post's own media, including when the extractor returns syndication data.
+`_TwitterLogger` recognizes the extractor's HTTP 429 syndication warning. Recheck that warning
+on upgrades; do not forward other raw `yt-dlp` diagnostics.
+
+Twitch Clips accepts `clips.twitch.tv` links (including embeds) and Twitch `/clip/<slug>` or
+`/<channel>/clip/<slug>` links. Ignore channels, streams and VODs during automatic handling.
+Preserve the case-sensitive slug, but pass only the canonical clip URL to `yt-dlp`. Match
+`display_id` rather than the numeric `id`. Select the best direct HTTPS MP4, download it through
+the normal video attachment and clear the signed URL before returning the attachment.
+If extraction, metadata validation or download fails, log `media_fallback service=twitch_clips`
+with a fixed reason before retrying once via `twitch-dl` at `source` quality. Do not log signed
+URLs or exception text. Both routes require an MP4 `ftyp` header and preserve the original source
+link in the Telegram caption.
 
 Reddit media captions can contain Markdown links generated by the service; the media command now sends
 those captions through `ResponseMessageItem.rich_markdown` / Telegram rich messages rather than
@@ -722,6 +746,26 @@ Supported service families discovered in code include:
 - Coub
 - Twitch Clips
 - Boosty
+
+Boosty uses `yt-dlp` first. `_BoostyPostIE._download_json()` keeps the original post because
+the normalized video ID is a block ID, not the OK `vid` in existing cache keys. Recheck this
+hook on `yt-dlp` upgrades. Keep the post title and the first native video, not external embeds.
+Request only direct MP4 formats. The default ceiling is `full_hd`; `--high` also allows
+`quad_hd` and `ultra_hd`. Verify the requested post ID and `hasAccess` before reading the
+video cache, including on the HTML fallback. Select the download URL only on a cache miss:
+an authorized post can have a cached video but no currently usable CDN URL.
+
+On extraction failure, unusable metadata or a failed/invalid primary download, log
+`media_fallback service=boosty` with a fixed reason before requesting `#initial-state`
+via Requests. Do not follow redirects with the cookie. When refreshing a failed CDN URL, require
+the same author ID and `vid`. Never send or cache a response without an MP4 `ftyp` header.
+
+Telegram separates a pasted Boosty `auth` cookie from the text or caption before caching
+the raw update. Keep the original message ID. `BoostyService` takes the cookie once and passes
+it to retries, not to the cache or the CDN. Each `yt-dlp` request gets a fresh in-memory cookie
+jar. Do not log cookie values, authorization headers, signed URLs or extractor exceptions.
+Attachment logging masks thumbnail URLs with query strings; the actual upload still uses the original URL.
+For local tests, use synthetic cookies and mocked subscription responses, never a user's session.
 
 Boosty post pages and subsequent OK CDN video downloads must use the same project-wide User-Agent: Boosty signs
 the returned player URLs for the User-Agent that requested the post, and a mismatch can produce a two-byte,
