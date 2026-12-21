@@ -209,13 +209,6 @@ disabled senders must not clear an outer sender's indicator. The worker refreshe
 its 15-second lease expires if the process dies. Use a fresh lock per acquisition and share its
 token only with that worker (`thread_local=False`).
 
-For Telegram indicator diagnostics, correlate `sendChatAction` and `sendVideo` records in
-`logs/debug.log` by `tg_trace` (one Request instance, normally one webhook), `chat_ref` and
-`topic_ref` (hashes of the actual outbound destination). Inspect `peer_kind`, `indicator`,
-`elapsed_ms` and the API response. A positive numeric peer is private; a negative one can
-be a group or channel. `chat_action` events distinguish a busy lease from a stopped worker,
-lease loss or a transport failure. A successful response does not prove client rendering.
-
 For local debugging without exposing a webhook, `python manage.py poll_tg` runs Telegram `getUpdates` polling through the same `TgBot.parse()` path. Use `--drop-webhook` when Telegram still has a webhook configured; add `--drop-pending-updates` only when old queued updates should be discarded.
 
 ### GitHub ingress
