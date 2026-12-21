@@ -153,7 +153,7 @@ class TwitterParserTestCase(SimpleTestCase):
 
 
 class InstagramParserTestCase(SimpleTestCase):
-    def test_get_media_finds_polaris_payload_at_any_require_position(self):
+    def test_iter_media_finds_polaris_payload_at_any_require_position(self):
         media = {"video_versions": [{"url": "https://example.com/video.mp4"}]}
         page_data = {
             "require": [
@@ -167,9 +167,9 @@ class InstagramParserTestCase(SimpleTestCase):
             ]
         }
 
-        result = InstagramParser._get_media([SimpleNamespace(text=json.dumps(page_data))])
+        result = list(InstagramParser._iter_media([SimpleNamespace(text=json.dumps(page_data))]))
 
-        self.assertEqual(result, media)
+        self.assertEqual(result, [media])
 
     def test_parse_media_keeps_caption_for_regular_media(self):
         data = InstagramParser._parse_media(

@@ -93,7 +93,7 @@ class MediaErrorTests(SimpleTestCase):
                 self.assertNotIn("«", result.msg)
                 self.assertNotIn("»", result.msg)
 
-    def test_media_reply_to_tiktok_photo_reports_unsupported_slides(self):
+    def test_media_reply_to_tiktok_photo_reaches_service(self):
         link = LinkAttachment()
         link.url = "https://www.tiktok.com/@user/photo/123"
         event = Event(use_db=False)
@@ -104,20 +104,24 @@ class MediaErrorTests(SimpleTestCase):
 
         command = Media()
         self.assertTrue(command.accept(event))
-        with self.assertRaises(PWarning) as caught:
+        with (
+            patch.object(TikTokService, "get_content_by_url", side_effect=PWarning("unavailable")) as get_content,
+            self.assertRaisesMessage(PWarning, "unavailable"),
+        ):
             command.check_and_start(Mock(), event)
 
-        self.assertIn("слайдами", caught.exception.msg)
+        get_content.assert_called_once_with(link.url)
 
-    def test_tiktok_ignores_implicit_non_video_links(self):
+    def test_tiktok_ignores_implicit_non_post_links(self):
         service = TikTokService(Mock(), Mock(), MediaKeys([], []), has_command_name=False)
-        for path in ("@user/photo/123", "@user", ""):
+        for path in ("@user/photo/not-an-id", "@user", "tag/demo", ""):
             with self.subTest(path=path), self.assertRaises(PSkip):
                 service.check_valid_url(f"https://www.tiktok.com/{path}")
 
-    def test_tiktok_accepts_video_and_short_links(self):
+    def test_tiktok_accepts_video_photo_and_short_links(self):
         service = TikTokService(Mock(), Mock(), MediaKeys([], []), has_command_name=True)
         service.check_valid_url("https://www.tiktok.com/@user/video/123")
+        service.check_valid_url("https://www.tiktok.com/@user/photo/123")
         service.check_valid_url("https://vm.tiktok.com/example/")
 
     def test_explicit_tiktok_profile_or_homepage_requests_video_link(self):
@@ -128,10 +132,14 @@ class MediaErrorTests(SimpleTestCase):
             self.assertIn("ссылку на видео", caught.exception.msg)
 
     def test_tiktok_timeout_does_not_claim_content_restriction(self):
-        error = TimeoutException()
-        with patch.object(TikTok, "_get_tiktok_request", side_effect=error):
+        error = requests.Timeout()
+        with (
+            patch.object(TikTok, "_extract", return_value=(None, 0, {})),
+            patch("apps.connectors.parsers.media_command.tiktok.requests.get", side_effect=error) as get,
+        ):
             with self.assertRaises(PWarning) as caught:
-                TikTok().get_video("https://www.tiktok.com/@user/video/1")
+                TikTok().get_post("https://www.tiktok.com/@user/video/1")
+        self.assertEqual(get.call_count, 5)
         self.assertEqual(caught.exception.msg, "Не удалось дождаться данных публикации TikTok. Попробуйте позже")
         self.assertIs(caught.exception.__cause__, error)
 
@@ -140,7 +148,7 @@ class MediaErrorTests(SimpleTestCase):
             with self.subTest(content=content):
                 service = TikTokService.__new__(TikTokService)
                 service.service = Mock()
-                service.service.get_video.return_value = SimpleNamespace(
+                service.service.get_post.return_value = SimpleNamespace(
                     video_download_url="https://example.com/video", thumbnail_url=None,
                     width=100, height=100, extra_data={"cookies": {}, "headers": {}},
                 )
@@ -154,7 +162,7 @@ class MediaErrorTests(SimpleTestCase):
     def test_tiktok_accepts_video_download(self):
         service = TikTokService.__new__(TikTokService)
         service.service = Mock()
-        service.service.get_video.return_value = SimpleNamespace(
+        service.service.get_post.return_value = SimpleNamespace(
             video_download_url="https://example.com/video", thumbnail_url=None,
             width=100, height=100, extra_data={"cookies": {}, "headers": {}},
         )
@@ -167,7 +175,7 @@ class MediaErrorTests(SimpleTestCase):
     def test_tiktok_refreshes_page_after_cdn_403(self):
         service = TikTokService.__new__(TikTokService)
         service.service = Mock()
-        service.service.get_video.side_effect = [
+        service.service.get_post.side_effect = [
             SimpleNamespace(
                 video_download_url=f"https://example.com/video-{i}",
                 thumbnail_url=None,
@@ -195,12 +203,12 @@ class MediaErrorTests(SimpleTestCase):
         )
         self.assertEqual(first.download_content.call_args.kwargs["cookies"], {"session": "1"})
         self.assertEqual(second.download_content.call_args.kwargs["cookies"], {"session": "2"})
-        self.assertEqual(service.service.get_video.call_count, 2)
+        self.assertEqual(service.service.get_post.call_count, 2)
 
     def test_tiktok_retries_same_url_without_chain_token_before_refreshing_page(self):
         service = TikTokService.__new__(TikTokService)
         service.service = Mock()
-        service.service.get_video.return_value = SimpleNamespace(
+        service.service.get_post.return_value = SimpleNamespace(
             video_download_url="https://example.com/video",
             thumbnail_url=None,
             width=100,
@@ -218,18 +226,18 @@ class MediaErrorTests(SimpleTestCase):
         result = service._get_content_by_url("https://www.tiktok.com/@user/video/1")
 
         self.assertEqual(result.attachments, [attachment])
-        service.service.get_video.assert_called_once()
+        service.service.get_post.assert_called_once()
         self.assertEqual(attachment.download_content.call_count, 2)
         self.assertEqual(
             [call.kwargs["cookies"] for call in attachment.download_content.call_args_list],
             [{"tt_chain_token": "bad", "session": "keep"}, {"session": "keep"}],
         )
-        self.assertEqual(service.service.get_video.return_value.extra_data["cookies"]["tt_chain_token"], "bad")
+        self.assertEqual(service.service.get_post.return_value.extra_data["cookies"]["tt_chain_token"], "bad")
 
     def test_tiktok_refreshes_page_when_cookie_fallback_also_gets_403(self):
         service = TikTokService.__new__(TikTokService)
         service.service = Mock()
-        service.service.get_video.return_value = SimpleNamespace(
+        service.service.get_post.return_value = SimpleNamespace(
             video_download_url="https://example.com/video",
             thumbnail_url=None,
             width=100,
@@ -250,12 +258,12 @@ class MediaErrorTests(SimpleTestCase):
 
         self.assertEqual(result.attachments, [second])
         self.assertEqual(first.download_content.call_count, 2)
-        self.assertEqual(service.service.get_video.call_count, 2)
+        self.assertEqual(service.service.get_post.call_count, 2)
 
     def test_tiktok_403_refresh_is_bounded_and_preserves_error(self):
         service = TikTokService.__new__(TikTokService)
         service.service = Mock()
-        service.service.get_video.return_value = SimpleNamespace(
+        service.service.get_post.return_value = SimpleNamespace(
             video_download_url="https://example.com/video",
             thumbnail_url=None,
             width=100,
@@ -277,7 +285,7 @@ class MediaErrorTests(SimpleTestCase):
 
         self.assertEqual(caught.exception.msg, "Медиасервис отказал в доступе. Не удалось загрузить медиа")
         self.assertIs(caught.exception.__cause__, error)
-        self.assertEqual(service.service.get_video.call_count, 3)
+        self.assertEqual(service.service.get_post.call_count, 3)
         self.assertEqual(attachment.download_content.call_count, 3)
 
     def test_tiktok_does_not_refresh_page_for_other_http_errors(self):
@@ -285,7 +293,7 @@ class MediaErrorTests(SimpleTestCase):
             with self.subTest(status=status):
                 service = TikTokService.__new__(TikTokService)
                 service.service = Mock()
-                service.service.get_video.return_value = SimpleNamespace(
+                service.service.get_post.return_value = SimpleNamespace(
                     video_download_url="https://example.com/video",
                     thumbnail_url=None,
                     width=100,
@@ -302,11 +310,13 @@ class MediaErrorTests(SimpleTestCase):
 
                 with self.assertRaises(requests.HTTPError):
                     service._get_content_by_url("https://www.tiktok.com/@user/video/1")
-                service.service.get_video.assert_called_once()
+                service.service.get_post.assert_called_once()
 
-    @patch("apps.connectors.parsers.media_command.instagram.requests.get", side_effect=requests.Timeout)
+    @patch(
+        "apps.connectors.parsers.media_command.instagram.requests.get", return_value=Mock(status_code=200, content=b"")
+    )
     def test_instagram_empty_page_is_not_reported_as_deleted(self, _http):
-        with patch.object(InstagramParser, "_get_instagram_request", return_value=None):
+        with patch("apps.connectors.parsers.media_command.instagram._InstagramPostIE.extract", return_value=None):
             with self.assertRaises(PWarning) as caught:
                 InstagramParser().get_data("https://www.instagram.com/p/test/")
         self.assertIn("Не удалось получить данные Instagram", caught.exception.msg)

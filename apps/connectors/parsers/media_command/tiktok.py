@@ -1,95 +1,246 @@
 import json
+import logging
+import re
+from dataclasses import dataclass
+from time import monotonic
+from urllib.parse import urljoin, urlsplit
 
+import requests
+import yt_dlp
 from bs4 import BeautifulSoup
-from selenium.common import TimeoutException
-from selenium.webdriver.support.ui import WebDriverWait
+from yt_dlp.extractor.tiktok import TikTokIE
 
 from apps.connectors.parsers.media_command.data import VideoData
-from apps.connectors.parsers.web_driver import get_web_driver, get_web_driver_headers
-from apps.shared.decorators import retry
+from apps.connectors.utils import get_default_headers
 from apps.shared.exceptions import PWarning
+from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
+
+
+@dataclass
+class TikTokPhotos:
+    images: list[list[str]]
+    audio_url: str | None
+    title: str | None
+    artist: str | None
 
 
 class TikTok:
-    AGE_RESTRICTION_MESSAGE = (
-        "This post may not be comfortable for some audiences. Log in to make the most of your experience."
+    HOSTS = ("www.tiktok.com", "tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com")
+    MEDIA_DOMAINS = (
+        ".tiktok.com",
+        ".tiktokv.com",
+        ".tiktokcdn.com",
+        ".tiktokcdn-eu.com",
+        ".tiktokcdn-us.com",
+        ".tiktokcdn-in.com",
     )
-    AUDIENCE_CONTROL = "This creator turned on audience controls. Log in to make the most of your TikTok experience."
-    UNCOMFOTRABLE_MESSAGE = "This post contains themes that some may find uncomfortable. Log in to make the most of your TikTok experience."
+    POST = re.compile(r"/@([\w.-]*)/(video|photo)/([0-9]{1,20})/?")
+    EMBED = re.compile(r"/(?:(?:h5/)?share/video|embed(?:/v2)?|v)/([0-9]{1,20})(?:\.html)?/?")
+    INVALID_LINK = "Пришлите ссылку на видео или фотопубликацию TikTok"
+    UNAVAILABLE = "Не удалось получить публикацию TikTok. Проверьте, открывается ли она без входа в аккаунт"
+    LOGIN = "TikTok требует входа для просмотра этой публикации. Бот не может её скачать"
+    LOGIN_MESSAGES = (
+        "This post may not be comfortable for some audiences. Log in to make the most of your experience.",
+        "This creator turned on audience controls. Log in to make the most of your TikTok experience.",
+        "This post contains themes that some may find uncomfortable. Log in to make the most of your TikTok experience.",
+    )
 
-    def __init__(self):
-        super().__init__()
+    @classmethod
+    def _is_short(cls, host, path):
+        if host in ("vm.tiktok.com", "vt.tiktok.com"):
+            return bool(re.fullmatch(r"/[a-zA-Z0-9_-]+/?", path))
+        return bool(re.fullmatch(r"/t/[a-zA-Z0-9_-]+/?", path))
 
-        self.errors = {10231: "TikTok сообщает, что публикация недоступна в регионе сервера"}
+    @classmethod
+    def supports_url(cls, url: str) -> bool:
+        parts = urlsplit(url)
+        return parts.hostname in cls.HOSTS and bool(
+            cls.POST.fullmatch(parts.path)
+            or cls.EMBED.fullmatch(parts.path)
+            or cls._is_short(parts.hostname, parts.path)
+        )
 
-    @retry(times=5, exceptions=(TimeoutException,))
-    def _get_tiktok_request(self, url):
-        web_driver = get_web_driver()
+    def _resolve(self, url: str) -> tuple[str, str, str]:
+        for _ in range(4):
+            parts = urlsplit(url)
+            if parts.hostname not in self.HOSTS or parts.scheme not in ("http", "https"):
+                break
+            if parts.path.rstrip("/") == "/login":
+                raise PWarning(self.LOGIN)
+            if match := self.POST.fullmatch(parts.path):
+                author, kind, post_id = match.groups()
+                # The photo page can omit itemStruct. The video page for the same ID
+                # includes imagePost.images and the optional music track.
+                return f"https://www.tiktok.com/@{author or '_'}/video/{post_id}", post_id, kind
+            if match := self.EMBED.fullmatch(parts.path):
+                return f"https://www.tiktok.com/@_/video/{match[1]}", match[1], "video"
+            if not self._is_short(parts.hostname, parts.path):
+                break
+            short_url = f"https://{parts.hostname}{parts.path}"
+            response = self._request_page(short_url)
+            if not response.is_redirect:
+                break
+            url = urljoin(short_url, response.headers["Location"])
+        raise PWarning(self.INVALID_LINK)
+
+    def get_post(self, url: str) -> VideoData | TikTokPhotos:
+        target, post_id, kind = self._resolve(url)
+        started = monotonic()
         try:
-            web_driver.get(url)
+            item, status, cookies = self._extract(target, post_id)
+            data = self._parse(item, status, cookies, post_id, kind)
+            reason = "ok" if data else "unusable_payload"
+        except yt_dlp.utils.YoutubeDLError as error:
+            message = str(error).lower()
+            if "log in for access" in message or "requiring login" in message:
+                raise PWarning(self.LOGIN) from error
+            data, reason = None, "extractor_error"
+        except OSError, ValueError, KeyError, TypeError, IndexError, AttributeError:
+            data, reason = None, "extraction_failed"
 
-            wait = WebDriverWait(web_driver, 2)
-            wait.until(lambda x: "__UNIVERSAL_DATA_FOR_REHYDRATION__" in x.page_source)
-            page_content = web_driver.page_source
-        finally:
-            cookies = web_driver.get_cookies()
-            headers = get_web_driver_headers(web_driver)
-            web_driver.quit()
-        return page_content, cookies, headers
+        logging.getLogger("bot").info(
+            "TikTok metadata route=%s kind=%s reason=%s yt_dlp_ms=%d",
+            "yt_dlp" if data else "requests_fallback",
+            kind,
+            reason,
+            round((monotonic() - started) * 1000),
+        )
+        if data:
+            return data
 
-    def get_video(self, url) -> VideoData:
-
+        response = self._request_page(target)
+        if response.is_redirect:
+            if urlsplit(response.headers["Location"]).path.rstrip("/") == "/login":
+                raise PWarning(self.LOGIN)
+            raise PWarning(self.UNAVAILABLE)
+        soup = BeautifulSoup(response.content, "html.parser")
+        if any(message in soup.get_text(" ", strip=True) for message in self.LOGIN_MESSAGES):
+            raise PWarning(self.LOGIN)
+        script = soup.find(id="__UNIVERSAL_DATA_FOR_REHYDRATION__")
+        if not script:
+            raise PWarning(self.UNAVAILABLE)
         try:
-            page_source, cookies, headers = self._get_tiktok_request(url)
-        except TimeoutException as error:
-            raise PWarning("Не удалось дождаться данных публикации TikTok. Попробуйте позже") from error
-
-        bs4 = BeautifulSoup(page_source, "html.parser")
-        if any([self.AGE_RESTRICTION_MESSAGE in x.text for x in bs4.find_all("p")]):
-            raise PWarning("TikTok требует входа для просмотра этой публикации. Бот не может её скачать")
-
-        bs4 = BeautifulSoup(page_source, "html.parser")
-        if any([self.AUDIENCE_CONTROL in x.text for x in bs4.find_all("p")]):
-            raise PWarning("TikTok требует входа для просмотра этой публикации. Бот не может её скачать")
-
-        bs4 = BeautifulSoup(page_source, "html.parser")
-        if any([self.UNCOMFOTRABLE_MESSAGE in x.text for x in bs4.find_all("p")]):
-            raise PWarning("TikTok требует входа для просмотра этой публикации. Бот не может её скачать")
-
-        script_data = bs4.find(id="__UNIVERSAL_DATA_FOR_REHYDRATION__")
-        data = json.loads(script_data.text)
-        video_detail = data["__DEFAULT_SCOPE__"].get("webapp.video-detail")
-
-        if video_detail:
-            self.raise_on_errors(video_detail)
-            return self.get_video_post(video_detail, cookies, headers)
-        else:
-            raise PWarning("Не удалось получить видео из TikTok. Публикации со слайдами пока не поддерживаются")
-
-    def raise_on_errors(self, video_detail):
-        if video_detail["statusCode"] in self.errors:
-            raise PWarning(self.errors[video_detail["statusCode"]])
+            detail = json.loads(script.text)["__DEFAULT_SCOPE__"]["webapp.video-detail"]
+            item = (detail.get("itemInfo") or {}).get("itemStruct")
+            data = self._parse(item, detail.get("statusCode", 0), response.cookies.get_dict(), post_id, kind)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise PWarning(self.UNAVAILABLE) from error
+        if not data:
+            raise PWarning(self.UNAVAILABLE)
+        return data
 
     @staticmethod
-    def get_video_post(video_detail, cookies, headers):
-        video_data = video_detail["itemInfo"]["itemStruct"]
+    def _extract(url, post_id):
+        # Standard extract_info() turns slideshows into audio-only results.
+        params = YtDlpVideoDownloader._prepare_ydl_params(
+            {"socket_timeout": 7, "extractor_retries": 0, "cachedir": False, "http_headers": get_default_headers()}
+        )
+        with yt_dlp.YoutubeDL(params) as ydl:
+            extractor = TikTokIE(ydl)
+            extractor.initialize()
+            item, status = extractor._extract_web_data_and_status(url, post_id)
+            cookies = {cookie.name: cookie.value for cookie in ydl.cookiejar.get_cookies_for_url(url)}
+        return item, status, cookies
 
-        cookies = {cookie["name"]: cookie["value"] for cookie in cookies}
+    @staticmethod
+    def _request_page(url: str) -> requests.Response:
+        for attempt in range(5):
+            try:
+                response = requests.get(url, headers=get_default_headers(), timeout=5, allow_redirects=False)
+                response.raise_for_status()
+                return response
+            except requests.Timeout as error:
+                if attempt == 4:
+                    raise PWarning("Не удалось дождаться данных публикации TikTok. Попробуйте позже") from error
+        raise PWarning(TikTok.UNAVAILABLE)
 
-        headers["range"] = "bytes=0-"
-        headers["accept-encoding"] = "identity;q=1, *;q=0"
-        headers["referer"] = "https://www.tiktok.com/"
+    @classmethod
+    def _media_url(cls, url) -> str | None:
+        if not isinstance(url, str):
+            return None
+        if url.startswith("//"):
+            url = "https:" + url
+        try:
+            parts = urlsplit(url)
+            if (
+                parts.scheme == "https"
+                and parts.hostname is not None
+                and parts.hostname.endswith(cls.MEDIA_DOMAINS)
+                and parts.username is None
+                and parts.port in (None, 443)
+            ):
+                return url
+        except ValueError:
+            return None
+        return None
 
+    @classmethod
+    def _video_url(cls, video) -> str | None:
+        play = video.get("playAddr")
+        for candidate in play if isinstance(play, list) else [play]:
+            src = candidate.get("src") if isinstance(candidate, dict) else candidate
+            if url := cls._media_url(src):
+                return url
+        for variant in video.get("bitrateInfo") or []:
+            address = variant.get("PlayAddr") if isinstance(variant, dict) else None
+            if not isinstance(address, dict):
+                continue
+            if "bytevc2" in str(address.get("UrlKey", "")).lower():
+                continue
+            for candidate in address.get("UrlList") or []:
+                url = cls._media_url(candidate)
+                if url and not urlsplit(url).path.endswith("/media-video-hvc1/"):
+                    return url
+        return None
+
+    @classmethod
+    def _parse(cls, item, status, cookies, post_id, kind) -> VideoData | TikTokPhotos | None:
+        if status == 10231:
+            raise PWarning("TikTok сообщает, что публикация недоступна в регионе сервера")
+        if status in (10216, 10222):
+            raise PWarning(cls.LOGIN)
+        if status or not isinstance(item, dict) or str(item.get("id")) != post_id:
+            return None
+        video = item.get("video") or {}
+        if item.get("isContentClassified") and not video:
+            raise PWarning(cls.LOGIN)
+        if kind == "photo" or item.get("imagePost"):
+            images = (item.get("imagePost") or {}).get("images")
+            if not isinstance(images, list) or not images:
+                return None
+            slides = []
+            for image in images:
+                urls = image["imageURL"]["urlList"]
+                candidates = [url for u in urls if (url := cls._media_url(u))] if isinstance(urls, list) else []
+                if not candidates:
+                    return None
+                slides.append(candidates)
+            music = item.get("music")
+            if not isinstance(music, dict):
+                music = {}
+            return TikTokPhotos(
+                images=slides,
+                audio_url=cls._media_url(music.get("playUrl")),
+                title=music.get("title"),
+                artist=music.get("authorName"),
+            )
+
+        video_url = cls._video_url(video)
+        if not video_url:
+            return None
+        headers = {
+            **get_default_headers(),
+            "range": "bytes=0-",
+            "accept-encoding": "identity;q=1, *;q=0",
+            "referer": "https://www.tiktok.com/",
+        }
         return VideoData(
-            title=None,
-            description=video_data.get("desc"),
-            thumbnail_url=video_data["video"]["originCover"],
-            width=video_data["video"]["width"],
-            height=video_data["video"]["height"],
-            duration=video_data["video"]["duration"],
-            video_download_url=video_data["video"]["playAddr"],
-            extra_data={
-                "cookies": cookies,
-                "headers": headers,
-            },
+            video_id=post_id,
+            description=item.get("desc"),
+            thumbnail_url=cls._media_url(video.get("originCover")),
+            width=video.get("width"),
+            height=video.get("height"),
+            duration=video.get("duration"),
+            video_download_url=video_url,
+            extra_data={"cookies": cookies, "headers": headers},
         )

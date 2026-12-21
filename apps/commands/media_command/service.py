@@ -22,6 +22,7 @@ class MediaServiceResponse:
     cache_url: str | None = None
     video_title: str | None = None
     need_to_wrap_html_tags: bool = True
+    summary_only: bool = False
 
 
 class MediaKeys:

@@ -543,29 +543,33 @@ This is another large, integration-heavy area.
 What it does:
 
 - detects media URLs in user messages
-- extracts Instagram media from both older `xdt_api__v1__...` page JSON and newer `xig_polaris_media` page JSON
-- tries direct HTML for `/reel/` and `/reels/` via `/reel/`, and `/p/` and `/tv/` via `/p/`.
-  The request strips query parameters, disables redirects and uses a two-second socket timeout.
-  A matching shortcode and complete HTTPS attachments are required. On failure Selenium gets the
-  original URL. Other supported links such as `/share/` go directly to Selenium.
-  Search `logs/debug.log` for `Instagram metadata route=` (`http`, `selenium_fallback` or
-  `selenium_direct`). These INFO records describe metadata routing, not CDN or Telegram delivery.
-  They include a reason and, when HTTP was attempted, the link kind and elapsed `http_ms`.
-- searches Instagram's nested bootstrap JSON recursively because media payloads can move between `require` entries
-- supports the logged-out `xig_logged_out_reels_feed.edges[].node` payload used by Reels pages;
-  selects the node matching the URL shortcode rather than downloading a recommended reel
-- detects Instagram logged-out age-gate messages during page loading and returns a user-facing warning instead of
-  falling through to the generic unknown-content parser error
-- retries Selenium's local-driver read timeout and maps final failure to the same user-facing availability warning
-  instead of an internal error
-- detects `/accounts/login/` redirects during the media wait and on navigation timeout. The bot reports
-  that Instagram requires login without retrying or logging the redirect URL.
-- retries unrecognized Instagram page-load or data-wait timeouts in a fresh browser (four attempts total),
-  but reports recognized viewing restrictions immediately. On the last Selenium timeout it logs the page
-  title and URL path, not query parameters, fragments, or page HTML.
-- also detects age gates exposed only as `xig_polaris_media.gating_ruling`, where
-  `if_not_gated_logged_out` is null, and never returns an empty media response for unsupported payloads
-- intentionally leaves Instagram Reels captions empty while preserving captions for other Instagram media types
+- extracts Instagram posts with `yt-dlp` first, then Requests on extraction failure or unusable
+  metadata. Neither route launches Selenium or uses an Instagram account. Normalize `/reel/` and
+  `/reels/` to `/reel/`, and `/p/` and `/tv/` to `/p/`, dropping query parameters and fragments.
+  `/share/` tokens are not shortcodes: resolve them first with Requests, then pass the Instagram
+  post target to the normal flow. If the share URL serves HTML directly, parse that page instead.
+- `_InstagramPostIE` preserves the original product via `InstagramIE._extract_product()` because
+  normalized video metadata loses Reel markers, carousel counts and photo/video distinctions.
+  Keep `ignore_no_formats_error` for photos. Recheck this internal hook when updating `yt-dlp`.
+  Both paths use the same validation: match the shortcode, keep complete HTTPS attachments in order,
+  never substitute a video cover for a missing video, and omit captions only for Reels, including
+  Reels linked via `/p/`.
+- public Instagram Highlights (`/stories/highlights/<id>/`) use the same metadata routes.
+  `_InstagramHighlightsIE` captures `reels["highlight:<id>"]` via `InstagramStoryIE._download_json()`
+  before `yt-dlp` filters photos out of its video playlist. Recheck this hook on upgrades. The
+  Requests fallback finds the matching collection in page JSON. Reject incomplete collections
+  rather than reporting partial counts. For Highlights, return a `summary_only` response with
+  photo and video counts. Keep the original message and never download or repost the attachments.
+  Ordinary 24-hour Stories remain unsupported without login.
+- the Requests fallback searches `xdt_api__v1__...`, `xig_polaris_media` and
+  `xig_logged_out_reels_feed` in nested page JSON. Match the requested Reel rather than a recommendation.
+  Do not follow arbitrary redirects. Retry timeouts only (four attempts per page, five-second socket
+  timeout); report login redirects, age gates, `gating_ruling` and rate limits without retrying.
+  Search `logs/debug.log` for `Instagram metadata route=requests_fallback`. The INFO record is written
+  before parsing the fallback, even if it fails. It contains the link kind, a fixed reason and, when
+  attempted, elapsed `yt_dlp_ms`. Successful primary extraction logs `route=yt_dlp`. Never log the
+  URL, shortcode, share token, page contents or extractor exception text in these records.
+  These records describe metadata routing, not CDN downloads or Telegram delivery.
 - chooses a service implementation by hostname
 - downloads or extracts content
 - may cache downloaded videos
@@ -583,8 +587,21 @@ responses from being uploaded as tiny, unplayable MP4 files. The existing attach
 these HTTP errors; TikTok downloads occur inside the media command's transport-error mapping scope.
 TikTok also rejects empty downloads and HTML returned with a successful HTTP status before uploading or caching
 the attachment; the user receives a retry-later warning instead of an invalid video file.
-Explicit `/медиа` requests, including replies, report unsupported TikTok `/@user/photo/ID` slideshows
-and ask for a video link on profile or homepage URLs. Ignore these links during automatic detection.
+TikTok uses `TikTokIE._extract_web_data_and_status()` from `yt-dlp` without Selenium. Recheck this
+internal method on upgrades: normal extraction discards carousel photos and returns only audio.
+Resolve short links with Requests, following only recognized TikTok paths. For `/@user/photo/ID`
+as well as `/@user/video/ID`, read the `/video/ID` page for the same author and verify the post ID.
+When extraction fails or returns unusable data, log `TikTok metadata route=requests_fallback`
+before reading `__UNIVERSAL_DATA_FOR_REHYDRATION__` via Requests. Both routes use the same
+validation. Log only the route, kind, fixed reason and elapsed time, not URLs, cookies or exceptions.
+Known regional and login restrictions do not trigger retries.
+
+For TikTok photo posts, download and validate all slides in `imagePost.images` order before sending
+anything. Send the optional `music.playUrl` track as a separate audio message first, without a
+caption. Missing, invalid or unreachable audio must not block photos. The next `ResponseMessageItem`
+holds all photos and the source. Leave album and caption splitting to `TgBot`. Only delete the
+original message after the photo response succeeds. Explicit `/медиа` requests, including replies,
+ask for a post link on profile or homepage URLs. Ignore these links during automatic detection.
 Do not raise `PSkipContinue` for explicit requests: it makes the router report an unknown command.
 For intermittent TikTok CDN HTTP 403 responses, `TikTokService` first retries the same URL
 without `tt_chain_token`, then reopens the post for fresh video URL, cookies, and headers
@@ -597,7 +614,8 @@ complete MP4 with HTTP 206. Do not remove the token
 unconditionally. The attachment's existing Requests retry still handles each cookie/URL
 combination; this fallback is limited to HTTP 403 from the video download, not parser/page
 errors or other HTTP statuses. Exhausted attempts retain the HTTP error for
-`media_request_errors()` to translate.
+`media_request_errors()` to translate. Search for `TikTok CDN route=` to distinguish cookie retries,
+metadata refreshes and retries with another image URL from metadata fallback.
 
 X/Twitter uses the installed `yt-dlp` Twitter extractor without Selenium (issue #1130).
 Direct `tweet-result` requests started returning HTTP 403 for public posts in December 2026.

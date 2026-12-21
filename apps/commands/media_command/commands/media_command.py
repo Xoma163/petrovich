@@ -17,7 +17,7 @@ from apps.commands.media_command.services.coub import CoubService
 from apps.commands.media_command.services.instagram import InstagramService
 from apps.commands.media_command.services.pinterest import PinterestService
 from apps.commands.media_command.services.reddit import RedditService
-from apps.commands.media_command.services.tiktok import TikTokService
+from apps.commands.media_command.services.tiktok import TikTokPhotoResponse, TikTokService
 from apps.commands.media_command.services.twitch_clips import TwitchClipsService
 from apps.commands.media_command.services.twitter import TwitterService
 from apps.commands.media_command.services.vk_video import VKVideoService
@@ -104,7 +104,9 @@ class Media(AcceptExtraCommand):
             "Поддерживаемые соцсети: Youtube Video/Youtube Music/Reddit/TikTok/Instagram/Twitter/"
             "Yandex Music/Pinterest/Coub/VK Video/TwitchClips/Boosty\n"
             "\n"
-            "Некоторые сервисы доступны только доверенным пользователям: Yandex Music\n"
+            "Некоторые сервисы доступны только доверенным пользователям: Yandex Music, Instagram\n"
+            "Для «Актуального» в Instagram бот показывает только количество фото и видео\n"
+            "Для фотопубликаций TikTok бот сначала присылает музыку, если она доступна, затем фото с источником\n"
             "По умолчанию видео для Youtube/VK Video/Boosty качается в качестве до 1080p\n"
             "Без явного вызова /медиа видео из Youtube в чате качаются только если длина видоса менее 2 минут или это Shorts\n"
             "\n"
@@ -173,6 +175,17 @@ class Media(AcceptExtraCommand):
 
         with media_request_errors():
             media_response = service.get_content_by_url(chosen_url)
+
+        if media_response.summary_only:
+            # A summary does not replace the original message with the link.
+            source_event = self.event if self.event.has_attachment(LinkAttachment) else self.event.fwd[0]
+            return ResponseMessage(
+                ResponseMessageItem(
+                    text=media_response.text,
+                    reply_to=source_event.message.id,
+                    disable_web_page_preview=True,
+                )
+            )
 
         att_is_video = bool(media_response.cache_url)
         if media_response.attachments:
@@ -302,10 +315,21 @@ class Media(AcceptExtraCommand):
         else:
             rmi.parse_mode = TelegramParseMode.HTML
 
+        messages = []
+        if isinstance(media_response, TikTokPhotoResponse) and media_response.audio:
+            audio = ResponseMessageItem(
+                attachments=media_response.audio,
+                reply_to=reply_to,
+                peer_id=self.event.peer_id,
+                message_thread_id=self.event.message_thread_id,
+            )
+            self.bot.send_response_message_item(audio)
+            messages.append(audio)
+        messages.append(rmi)
         br = self.bot.send_response_message_item(rmi)
         if br.success:
             self.bot.delete_messages(self.event.peer_id, self.event.message.id)
-        return ResponseMessage(rmi, send=False)
+        return ResponseMessage(messages, send=False)
 
     def _get_source_link(self) -> str:
         """

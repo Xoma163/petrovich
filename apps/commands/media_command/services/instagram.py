@@ -12,6 +12,12 @@ class InstagramService(MediaService):
 
     def get_content_by_url(self, url: str) -> MediaServiceResponse:
         data: InstagramAPIData = self.service.get_data(url)
+        if data.is_highlight:
+            photos = sum(item.content_type == InstagramAPIDataItem.CONTENT_TYPE_IMAGE for item in data.items)
+            return MediaServiceResponse(
+                text=f"В «Актуальном» {photos} фото и {len(data.items) - photos} видео.",
+                summary_only=True,
+            )
 
         attachments = []
         for item in data.items:
