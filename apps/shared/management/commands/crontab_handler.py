@@ -17,8 +17,6 @@ class Command(BaseCommand):
             # ScheduleItem("0 10 * * *", "check_birthday"),
             # Проверка оповещений
             ScheduleItem("*/1 * * * *", "check_notify"),
-            # Отправка новостей Паше
-            ScheduleItem("0 */6 * * *", "check_pasha_news", "130"),
             # Удаление сущностей которые должны быть удалены со временем
             ScheduleItem("0 9 * * *", "auto_delete"),
         ]
@@ -30,7 +28,7 @@ class Command(BaseCommand):
             # Берём прошедшие события но в пределах 1 минуты
             if item.cron.previous(dt_now) != -60:
                 continue
-            thread = threading.Thread(target=self._run_command_in_thread, args=item.thread_args)
+            thread = threading.Thread(target=self._run_command_in_thread, args=(item.command,))
             threads.append(thread)
 
         for thread in threads:
@@ -40,24 +38,15 @@ class Command(BaseCommand):
             thread.join()
 
     @staticmethod
-    def _run_command_in_thread(*args):
+    def _run_command_in_thread(command: str):
         close_old_connections()
         try:
-            call_command(*args)
+            call_command(command)
         finally:
             connections.close_all()
 
 
 class ScheduleItem:
-    def __init__(self, cron: str, command: str, args: str = None, kwargs: dict = None):
+    def __init__(self, cron: str, command: str):
         self.cron = CronTab(cron)
         self.command = command
-        self.args = args
-        self.kwargs = kwargs
-
-    @property
-    def thread_args(self):
-        _args = [self.command]
-        if self.args:
-            _args.append(self.args)
-        return _args

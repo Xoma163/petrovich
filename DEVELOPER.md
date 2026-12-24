@@ -916,7 +916,8 @@ Example:
 
 Treat this area as operationally sensitive.
 
-`check_birthday` is not included in `crontab_handler`'s schedule; it remains available for manual runs.
+`crontab_handler` runs only `check_notify` every minute and `auto_delete` daily, both without arguments.
+`check_birthday` remains available for manual runs.
 The `check_birthday` management command loads profile settings and eligible chats with the birthday
 profiles. Each profile uses its own prefetched chat list: never overwrite the shared eligible-chat
 queryset inside the loop, because doing so suppresses messages for subsequent birthday profiles with
@@ -1091,7 +1092,6 @@ python manage.py initial
 python manage.py crontab_handler
 python manage.py check_birthday
 python manage.py auto_delete
-python manage.py check_pasha_news
 python manage.py download_memes
 python manage.py reset_migrations
 python manage.py check_notify
