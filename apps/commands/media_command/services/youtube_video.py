@@ -61,26 +61,28 @@ class YoutubeVideoService(MediaService):
         return match[1] if match else None
 
     def _download(self, url: str, audio_language: str | None) -> MediaServiceResponse:
+        # Если нет форс флага, сообщение из чата, длительность видео более 2-х минут, не было вызова команды, видео - не шортс тогда скип
+        limit_duration = not self.media_keys.force and self.event.is_from_chat and not self.has_command_name
         video_data = self.service.get_video_info(
             url,
             high_res=self.media_keys.high_resolution,
             audio_language=audio_language,
+            check_duration=self._check_duration if limit_duration else None,
         )
 
-        # Если нет форс флага, сообщение из чата, длительность видео более 2-х минут, не было вызова команды, видео - не шортс тогда скип
-        if (
-            not self.media_keys.force
-            and self.event.is_from_chat
-            and video_data.duration > 120
-            and not self.has_command_name
-            and not video_data.is_short_video
-        ):
-            raise PSkip()
+        # Early metadata may not include the duration or video type.
+        if limit_duration and not video_data.is_short_video:
+            self._check_duration(video_data.duration)
 
         with self._video_action():
             result = self._get_content_by_url(video_data, url)
             result.cacheable = self._can_cache_short(video_data, url)
             return result
+
+    @staticmethod
+    def _check_duration(duration: int | None) -> None:
+        if duration is not None and duration > 120:
+            raise PSkip()
 
     def _can_cache_short(self, data: VideoData, url: str) -> bool:
         # A /shorts/ URL can also point to a regular video. Never let a forged

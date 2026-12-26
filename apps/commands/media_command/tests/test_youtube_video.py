@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 
 import yt_dlp
 from django.test import SimpleTestCase
+from yt_dlp.extractor.youtube import YoutubeIE
 
 from apps.bot.core.chat_actions import ChatActionEnum
 from apps.bot.core.messages.message import Message
@@ -532,6 +533,43 @@ class YoutubeVideoTests(SimpleTestCase):
         self.assertEqual(params["js_runtimes"], {"deno": {"path": "C:\\app\\.venv\\Scripts\\deno.exe"}})
 
     @patch("yt_dlp.YoutubeDL")
+    def test_embedded_client_fallback_is_scoped_to_one_video(self, ydl):
+        service = YoutubeVideo()
+        info = self._get_video_info_with_formats([
+            {
+                "format_id": "140", "resolution": "audio only", "acodec": "mp4a.40.2",
+                "language": "ru", "url": "https://example.com/audio",
+            },
+            {
+                "format_id": "136", "vbr": 1000, "ext": "mp4", "vcodec": "avc1", "acodec": "none",
+                "dynamic_range": "SDR", "width": 1280, "height": 720, "url": "https://example.com/video",
+            },
+        ])
+        extract = ydl.return_value.__enter__.return_value.extract_info
+        extract.side_effect = [
+            yt_dlp.utils.DownloadError("Requested format is not available. private"),
+            info,
+            info,
+        ]
+        with self.assertLogs("bot", "ERROR") as logs:
+            data = service.get_video_info("https://youtu.be/example", audio_language="ru")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("service=youtube stage=metadata source=yt_dlp target=web_embedded", logs.output[0])
+        self.assertNotIn("private", logs.output[0])
+
+        service.get_video_info("https://youtu.be/other")
+        clients = {"youtube": {"player_client": ["default", "web_embedded"]}}
+        self.assertEqual(
+            [call.args[0].get("extractor_args") for call in ydl.call_args_list],
+            [None, clients, None],
+        )
+        with patch.object(service.downloader, "download_to_bytes", return_value=b"video") as download:
+            service.download_video(data)
+        params = download.call_args.kwargs["ydl_params"]
+        self.assertEqual(params["extractor_args"], clients)
+        self.assertTrue(params["format"].startswith("136+140/"))
+
+    @patch("yt_dlp.YoutubeDL")
     def test_get_video_info_retries_unavailable_format_within_existing_attempt_limit(self, ydl):
         service = YoutubeVideo()
         info = self._get_video_info_with_formats([
@@ -551,6 +589,9 @@ class YoutubeVideoTests(SimpleTestCase):
 
         self.assertEqual(extract.call_count, 3)
         self.assertEqual(data.extra_data["video_format_id"], "18")
+        self.assertEqual(
+            ydl.call_args.args[0]["extractor_args"], {"youtube": {"player_client": ["default", "web_embedded"]}}
+        )
 
     @patch("yt_dlp.YoutubeDL")
     def test_get_video_info_preserves_last_unavailable_format_error(self, ydl):
@@ -681,6 +722,50 @@ class YoutubeVideoTests(SimpleTestCase):
 
 class YoutubeVideoAutoDownloadTests(SimpleTestCase):
     @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
+    @patch("apps.shared.decorators.time.sleep")
+    def test_long_group_video_with_only_storyboards_is_skipped_before_format_selection(self, sleep, sender):
+        event = SimpleNamespace(log_filter={}, is_from_chat=True)
+        service = YoutubeVideoService(Mock(), event, MediaKeys([], []), has_command_name=False)
+        info = YoutubeVideoTests._get_video_info_with_formats([
+            {
+                "format_id": "sb0", "url": "https://example.com/storyboard", "ext": "mhtml",
+                "protocol": "mhtml", "vcodec": "none", "acodec": "none",
+            },
+        ])
+        info.update(id="abc123XYZ_-", duration=187)
+        with (
+            patch.object(YoutubeIE, "_real_extract", return_value=info) as extract,
+            patch.object(yt_dlp.YoutubeDL, "urlopen", side_effect=AssertionError("Unexpected network")),
+            patch.object(service, "_get_cached_video", side_effect=lambda key, download: download()),
+            self.assertNoLogs("bot", "ERROR"),
+            self.assertRaises(PSkip),
+        ):
+            service.get_content_by_url("https://youtu.be/abc123XYZ_-")
+        extract.assert_called_once()
+        sender.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_early_duration_check_exempts_shorts_by_url_or_metadata(self):
+        for path, media_type in (("shorts/abc123XYZ_-", "video"), ("watch?v=abc123XYZ_-", "short")):
+            with self.subTest(path=path):
+                service = YoutubeVideo()
+                info = YoutubeVideoTests._get_video_info_with_formats([
+                    {
+                        "format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a",
+                        "dynamic_range": "SDR", "width": 640, "height": 360, "url": "https://example.com/video.mp4",
+                    },
+                ])
+                info.update(id="abc123XYZ_-", duration=150, media_type=media_type)
+                with (
+                    patch.object(YoutubeIE, "_real_extract", return_value=info),
+                    patch.object(yt_dlp.YoutubeDL, "urlopen", side_effect=AssertionError("Unexpected network")),
+                ):
+                    data = service.get_video_info(
+                        f"https://www.youtube.com/{path}", check_duration=YoutubeVideoService._check_duration
+                    )
+                self.assertTrue(data.is_short_video)
+
+    @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
     def test_shorts_indicator_covers_cache_wait_even_when_another_chat_downloads(self, sender):
         event = SimpleNamespace(log_filter={}, is_from_chat=True, peer_id=-17, message_thread_id=42)
         service = YoutubeVideoService(Mock(), event, MediaKeys([], []), has_command_name=False)
@@ -717,19 +802,23 @@ class YoutubeVideoAutoDownloadTests(SimpleTestCase):
     @patch("apps.commands.media_command.services.youtube_video.ChatActionSender")
     def test_explicit_force_shorts_and_two_minute_videos_still_download(self, _):
         event = SimpleNamespace(log_filter={}, is_from_chat=True, peer_id=1, message_thread_id=None)
-        for explicit, keys, short, duration in (
-            (True, [], False, 121),
-            (False, ["force"], False, 121),
-            (False, [], True, 121),
-            (False, [], False, 120),
+        for group, explicit, keys, short, duration in (
+            (True, True, [], False, 121),
+            (True, False, ["force"], False, 121),
+            (True, False, [], True, 121),
+            (True, False, [], False, 120),
+            (False, False, [], False, 121),
         ):
-            with self.subTest(explicit=explicit, keys=keys, short=short, duration=duration):
+            with self.subTest(group=group, explicit=explicit, keys=keys, short=short, duration=duration):
+                event.is_from_chat = group
                 service = YoutubeVideoService(Mock(), event, MediaKeys(keys, []), has_command_name=explicit)
                 data = VideoData(duration=duration, is_short_video=short)
                 service.service.get_video_info = Mock(return_value=data)
                 service._get_content_by_url = Mock()
                 service.get_content_by_url("https://youtu.be/example")
                 service._get_content_by_url.assert_called_once_with(data, "https://youtu.be/example")
+                if explicit or keys or not group:
+                    self.assertIsNone(service.service.get_video_info.call_args.kwargs["check_duration"])
 
 
 class YoutubeVideoLanguageOptionTests(SimpleTestCase):

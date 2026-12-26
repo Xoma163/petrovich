@@ -680,7 +680,10 @@ runtime for some otherwise public videos. The YouTube parser first checks `PATH`
 The project uses `yt-dlp` 2026.11.23 or newer for current YouTube player compatibility. YouTube may still
 temporarily reject unauthenticated extraction with a bot check, as seen for the link in issue #1123.
 In group chats, automatic YouTube handling skips non-Shorts longer than 120 seconds unless forced.
-This `PSkip` must not retry the service call or repeat metadata extraction. Explicit `/медиа` is unaffected.
+Pass the service's duration check to `yt-dlp` via a metadata-only `match_filter` so a long regular
+video is skipped before format selection even if only storyboards are available. Keep the final
+duration check for incomplete early metadata. `PSkip` must not retry the service call or repeat
+metadata extraction. Explicit `/медиа`, private chats and Shorts are unaffected.
 For `/shorts/` links start `upload_video` before checking the cache, so chats waiting for another
 download have their own indicator. For regular YouTube links wait until the duration check passes.
 Custom Telegram attachment thumbnails are optional: if the source is unreachable (including HTTP 404) or
@@ -714,9 +717,12 @@ YouTube can intermittently return only a progressive MP4 and no separate audio-o
 three metadata requests for the preferred split video/audio formats, then falls back to the progressive MP4
 instead of rejecting a playable video with `Не получилось найти аудиодорожку`. The download format selector also
 includes a progressive MP4 fallback because yt-dlp performs a fresh extraction when the actual download starts.
-If yt-dlp reports `Requested format is not available` during metadata extraction, the parser retries within
-the same three attempts total, preserving the last error on exhaustion. HTTP 403/404 alone do not trigger
-metadata retries; they can trigger a different format only during the actual download.
+If yt-dlp reports `Requested format is not available` during metadata extraction, add `web_embedded`
+alongside the default YouTube clients for the remaining attempts (three total). This can recover a
+playable MP4 when other clients return only storyboards. Keep that client choice in `VideoData.extra_data`
+for the fresh extraction during download, not on the parser instance. Log the switch once as
+`media_fallback service=youtube stage=metadata` and preserve the last error on exhaustion.
+HTTP 403/404 alone do not trigger metadata retries; they can trigger a different format only during the actual download.
 At a chosen resolution, YouTube prefers a direct HTTPS video stream over an HLS (`m3u8_native`) variant if both are
 available. Some Shorts advertise an HLS manifest that returns 404 even though the corresponding HTTPS stream works;
 keep HLS when there is no direct stream of the same dimensions. If the selected format fails with HTTP 403/404 or

@@ -1,6 +1,7 @@
 import re
 import shutil
 import sys
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlparse, parse_qsl
@@ -39,15 +40,29 @@ class YoutubeVideo:
         high_res=False,
         _timedelta: float | None = None,
         audio_language: str | None = None,
+        check_duration: Callable[[int | None], None] | None = None,
     ) -> VideoData:
+        def match_filter(info: dict, *, incomplete: bool) -> None:
+            # yt-dlp calls this before selecting a format, even when only storyboards are available.
+            if check_duration and info.get("media_type") == "video":
+                check_duration(info.get("duration"))
+
         audio_language = self._normalize_audio_language(audio_language)
+        include_web_embedded = False
         for attempt in range(self.VIDEO_INFO_EXTRACTION_ATTEMPTS):
             last_attempt = attempt == self.VIDEO_INFO_EXTRACTION_ATTEMPTS - 1
+            params = self._get_ydl_params(include_web_embedded=include_web_embedded)
+            if check_duration and "/shorts/" not in url:
+                params["match_filter"] = match_filter
             try:
-                video_info = self._get_video_info(url)
+                video_info = self._get_video_info(url, params)
             except PWarning as error:
                 if last_attempt or not self._is_unavailable_format(error, include_http_errors=False):
                     raise
+                if not include_web_embedded:
+                    # The embedded player can still offer an MP4 when other clients return only storyboards.
+                    log_media_fallback("youtube", "yt_dlp", "web_embedded", "format_unavailable", error=error)
+                    include_web_embedded = True
                 continue
 
             try:
@@ -84,6 +99,7 @@ class YoutubeVideo:
                 "fallback_video_format_ids": self._get_fallback_video_format_ids(video_info, video),
                 "audio_format_id": audio["format_id"] if audio else None,
                 "audio_language": audio_language,
+                "include_web_embedded": include_web_embedded,
             },
         )
 
@@ -97,7 +113,9 @@ class YoutubeVideo:
         format_id = data.extra_data["video_format_id"]
         if audio_format_id := data.extra_data.get("audio_format_id"):
             format_id = f"{format_id}+{audio_format_id}/best[ext=mp4][vcodec!=none][acodec!=none]"
-        ydl_params = self._get_ydl_params() | {"format": format_id, "merge_output_format": "mp4"}
+        # yt-dlp extracts the formats again during download.
+        ydl_params = self._get_ydl_params(include_web_embedded=data.extra_data.get("include_web_embedded", False))
+        ydl_params.update(format=format_id, merge_output_format="mp4")
         try:
             content = self.downloader.download_to_bytes(source_url, ydl_params=ydl_params)
         except PWarning as error:
@@ -246,14 +264,14 @@ class YoutubeVideo:
         )
         return [video["format_id"] for video in candidates[:2]]
 
-    def _get_video_info(self, url: str) -> dict:
-        video_info = self.downloader.extract_info(url, ydl_params=self._get_ydl_params())
+    def _get_video_info(self, url: str, ydl_params: dict) -> dict:
+        video_info = self.downloader.extract_info(url, ydl_params=ydl_params)
         if video_info["media_type"] == "livestream":
             raise PWarning("Это стрим. Я не могу его скачать")
         return video_info
 
     @staticmethod
-    def _get_ydl_params() -> dict:
+    def _get_ydl_params(*, include_web_embedded: bool = False) -> dict:
         deno_path = shutil.which("deno")
         if not deno_path:
             executable_name = "deno.exe" if sys.platform == "win32" else "deno"
@@ -261,11 +279,14 @@ class YoutubeVideo:
             if venv_deno_path.is_file():
                 deno_path = str(venv_deno_path)
 
-        return {
+        params = {
             "noplaylist": True,
             "js_runtimes": {"deno": {"path": deno_path} if deno_path else {}},
             "remote_components": ["ejs:npm", "ejs:github"],
         }
+        if include_web_embedded:
+            params["extractor_args"] = {"youtube": {"player_client": ["default", "web_embedded"]}}
+        return params
 
     @staticmethod
     def _prepare_ytdlp_error(error) -> PWarning:
