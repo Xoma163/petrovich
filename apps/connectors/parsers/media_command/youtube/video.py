@@ -12,7 +12,20 @@ from apps.bot.core.messages.attachments.video import VideoAttachment
 from apps.connectors.parsers.media_command.data import VideoData
 from apps.shared.exceptions import PWarning
 from apps.shared.utils.media_logging import log_media_fallback
-from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader
+from apps.shared.utils.video.yt_dlp_video_downloader import YtDlpVideoDownloader, _NothingLogger
+
+
+class _YoutubeMetadataLogger(_NothingLogger):
+    def __init__(self):
+        self.api_forbidden = False
+        self.only_images = False
+
+    def warning(self, msg):
+        # One client can fail while another succeeds. Keep only signals, never raw diagnostics.
+        if "Unable to download API page: HTTP Error 403:" in msg:
+            self.api_forbidden = True
+        if "Only images are available for download" in msg:
+            self.only_images = True
 
 
 class _IncompleteYoutubeFormats(Exception):
@@ -52,12 +65,19 @@ class YoutubeVideo:
         for attempt in range(self.VIDEO_INFO_EXTRACTION_ATTEMPTS):
             last_attempt = attempt == self.VIDEO_INFO_EXTRACTION_ATTEMPTS - 1
             params = self._get_ydl_params(include_web_embedded=include_web_embedded)
+            logger = _YoutubeMetadataLogger()
+            params["logger"] = logger
             if check_duration and "/shorts/" not in url:
                 params["match_filter"] = match_filter
             try:
                 video_info = self._get_video_info(url, params)
             except PWarning as error:
-                if last_attempt or not self._is_unavailable_format(error, include_http_errors=False):
+                if not self._is_unavailable_format(error, include_http_errors=False):
+                    raise
+                if logger.api_forbidden and logger.only_images:
+                    message = "YouTube отказал в доступе к данным видео (HTTP 403). Попробуйте позже"
+                    raise PWarning(message) from error.__cause__
+                if last_attempt:
                     raise
                 if not include_web_embedded:
                     # The embedded player can still offer an MP4 when other clients return only storyboards.

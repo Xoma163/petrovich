@@ -723,6 +723,11 @@ playable MP4 when other clients return only storyboards. Keep that client choice
 for the fresh extraction during download, not on the parser instance. Log the switch once as
 `media_fallback service=youtube stage=metadata` and preserve the last error on exhaustion.
 HTTP 403/404 alone do not trigger metadata retries; they can trigger a different format only during the actual download.
+For #1131, `yt-dlp` logged the YouTube API's HTTP 403 as a warning, then reported only images and
+raised a missing-format error. `_YoutubeMetadataLogger` tracks those two warnings per extraction.
+Only when both accompany that error, report the access refusal instead of retrying another client.
+Do not discard usable formats from other clients or treat a manifest 403 as an API refusal.
+Recheck the warning strings on `yt-dlp` upgrades. Never log the raw warnings.
 At a chosen resolution, YouTube prefers a direct HTTPS video stream over an HLS (`m3u8_native`) variant if both are
 available. Some Shorts advertise an HLS manifest that returns 404 even though the corresponding HTTPS stream works;
 keep HLS when there is no direct stream of the same dimensions. If the selected format fails with HTTP 403/404 or

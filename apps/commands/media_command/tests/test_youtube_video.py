@@ -606,6 +606,51 @@ class YoutubeVideoTests(SimpleTestCase):
         self.assertIs(raised.exception.__cause__, errors[-1])
         self.assertEqual(raised.exception.msg, "Не удалось получить доступный формат видео. Попробуйте позже")
 
+    def test_api_refusal_with_only_storyboards_stops_metadata_retries(self):
+        def extract(ie, url):
+            ie.report_warning("Unable to download API page: HTTP Error 403: Forbidden (private)")
+            return self._get_video_info_with_formats([
+                {
+                    "format_id": "sb0", "url": "https://example.com/storyboard", "ext": "mhtml",
+                    "protocol": "mhtml", "vcodec": "none", "acodec": "none",
+                },
+            ])
+
+        with (
+            patch.object(YoutubeIE, "_real_extract", autospec=True, side_effect=extract) as extract_video,
+            patch.object(yt_dlp.YoutubeDL, "urlopen", side_effect=AssertionError("Unexpected network")),
+            self.assertNoLogs("bot", "WARNING"),
+            self.assertRaises(PWarning) as raised,
+        ):
+            YoutubeVideo().get_video_info("https://www.youtube.com/shorts/abc123XYZ_-")
+
+        extract_video.assert_called_once()
+        self.assertEqual(raised.exception.msg, "YouTube отказал в доступе к данным видео (HTTP 403). Попробуйте позже")
+        self.assertIsInstance(raised.exception.__cause__, yt_dlp.utils.DownloadError)
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_api_warning_does_not_discard_usable_formats_or_affect_the_next_attempt(self, ydl):
+        info = self._get_video_info_with_formats([
+            {
+                "format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a",
+                "dynamic_range": "SDR", "width": 640, "height": 360, "url": "https://example.com/video.mp4",
+            },
+        ])
+
+        def extract(url, download):
+            logger = ydl.call_args.args[0]["logger"]
+            if ydl.call_count == 2:
+                logger.warning("Unable to download m3u8 information: HTTP Error 403: Forbidden")
+                logger.warning("Only images are available for download. Use --list-formats to see them")
+                raise yt_dlp.utils.DownloadError("Requested format is not available.")
+            logger.warning("Unable to download API page: HTTP Error 403: Forbidden")
+            return info
+
+        ydl.return_value.__enter__.return_value.extract_info.side_effect = extract
+        data = YoutubeVideo().get_video_info("https://www.youtube.com/shorts/abc123XYZ_-")
+        self.assertEqual(ydl.call_count, 3)
+        self.assertEqual(data.video_download_url, "https://example.com/video.mp4")
+
     @patch("yt_dlp.YoutubeDL")
     def test_get_video_info_does_not_retry_other_extraction_errors(self, ydl):
         extract = ydl.return_value.__enter__.return_value.extract_info
