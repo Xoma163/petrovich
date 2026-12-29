@@ -17,6 +17,9 @@ class APIHandler:
     def post(self, url, *args, **kwargs) -> Response:
         return self._do(url, "post", *args, **kwargs)
 
+    def patch(self, url, *args, **kwargs) -> Response:
+        return self._do(url, "patch", *args, **kwargs)
+
     def _do(self, url, method, *args, **kwargs) -> Response:
         log = kwargs.pop("log", True)
         if not kwargs.get("headers") and self.headers:

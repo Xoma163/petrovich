@@ -1,4 +1,5 @@
 import datetime
+import hmac
 import json
 import re
 
@@ -101,7 +102,18 @@ class GithubView(CSRFExemptMixin, View):
         return photo_attachments, comment
 
     def post(self, request):
+        secret = env.str("GITHUB_WEBHOOK_SECRET", default="")
+        if secret:
+            signature = request.headers.get("X-Hub-Signature-256", "")
+            expected = "sha256=" + hmac.new(secret.encode(), request.body, "sha256").hexdigest()
+            if not hmac.compare_digest(expected.encode(), signature.encode()):
+                return HttpResponse(status=403)
+
         data = json.loads(request.body)
+        if data.get("repository", {}).get("full_name") != f"{GithubIssueAPI.REPO_OWNER}/{GithubIssueAPI.REPO_NAME}":
+            return HttpResponse(status=403)
+        if not data.get("issue"):
+            return HttpResponse("ok", status=200)
         issue = GithubIssueAPI(log_filter=None)
         issue.parse_response(data["issue"])
 
@@ -114,7 +126,8 @@ class GithubView(CSRFExemptMixin, View):
         elif (
             data["action"] == "created"
             and data.get("comment")
-            and data["comment"]["user"]["id"] == data["issue"]["user"]["id"]
+            and (data["comment"].get("user") or {}).get("login") == GithubIssueAPI.REPO_OWNER
+            and (data["issue"].get("user") or {}).get("login") in (GithubIssueAPI.REPO_OWNER, GithubIssueAPI.BOT_LOGIN)
         ):
             self.created_comment(data, issue)
         elif data["action"] == "labeled":

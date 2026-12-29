@@ -1,12 +1,8 @@
-import json
 import re
 from datetime import UTC, datetime
 
-from requests import HTTPError
-
 from apps.bot.models import Profile
 from apps.connectors.api.github.github import GithubAPI
-from apps.shared.exceptions import PWarning
 
 
 class GithubIssueAPI(GithubAPI):
@@ -14,7 +10,6 @@ class GithubIssueAPI(GithubAPI):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.requests.headers = self.HEADERS
 
         self.id: str = ""
         self.number: str = ""
@@ -34,7 +29,9 @@ class GithubIssueAPI(GithubAPI):
         self.title = response["title"]
         self.labels = [x["name"] for x in response["labels"]]
         self.body = response["body"] or ""
-        self.assignee = response["assignee"]
+        assignees = response.get("assignees") or []
+        assignee = assignees[0] if assignees else response.get("assignee")
+        self.assignee = assignee["login"] if assignee else ""
         self.remote_url = response["html_url"]
         self.created_at = datetime.strptime(response["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
         self.state_reason = response["state_reason"]
@@ -49,13 +46,12 @@ class GithubIssueAPI(GithubAPI):
                 self.author = None
 
     def get_from_github(self):
-        r = self.requests.post(f"{self.ISSUES_URL}/{self.number}")
-        try:
-            r.raise_for_status()
-        except HTTPError:
-            raise PWarning(f"Не удалось найти issue с id {self.number} на github")
-        r_json = r.json()
-        self.parse_response(r_json)
+        response = self._request_json(
+            self.requests.get,
+            f"{self.ISSUES_URL}/{self.number}",
+            f"Не удалось найти issue с id {self.number} на github",
+        )
+        self.parse_response(response)
 
     def create_in_github(self):
         """Создание issue."""
@@ -63,46 +59,36 @@ class GithubIssueAPI(GithubAPI):
         issue_data = {
             "title": self.title,
             "body": self.body,
-            "assignee": self.assignee,
+            "assignees": [self.assignee] if self.assignee else [],
             "labels": self.labels,
         }
 
-        r = self.requests.post(self.ISSUES_URL, json.dumps(issue_data))
-        r_json = r.json()
-
-        try:
-            r.raise_for_status()
-        except HTTPError:
-            raise PWarning("Проблема с созданием issue на github")
-
-        self.remote_url = r_json["html_url"]
+        response = self._request_json(
+            self.requests.post, self.ISSUES_URL, "Проблема с созданием issue на github", json=issue_data
+        )
+        self.remote_url = response["html_url"]
 
     def add_comment(self, comment: str):
         """Добавление комментария."""
 
-        comment_data = {"body": comment}
-        COMMENT_URL = f"{self.ISSUES_URL}/{self.number}/comments"
-        r = self.requests.post(COMMENT_URL, json.dumps(comment_data))
-
-        try:
-            r.raise_for_status()
-        except HTTPError:
-            raise PWarning("Проблема с созданием комментария на github")
+        self._request_json(
+            self.requests.post,
+            f"{self.ISSUES_URL}/{self.number}/comments",
+            "Проблема с созданием комментария на github",
+            json={"body": comment},
+        )
 
     def delete_in_github(self) -> dict:
         issue_data = {"state": "closed", "labels": self.labels + ["Не пофикшу"]}
-        r = self.requests.post(f"{self.ISSUES_URL}/{self.number}", json.dumps(issue_data))
-
-        try:
-            r.raise_for_status()
-        except HTTPError:
-            raise PWarning("Проблема с удалением issue на github")
-
-        r_json = r.json()
-        return r_json
+        return self._request_json(
+            self.requests.patch,
+            f"{self.ISSUES_URL}/{self.number}",
+            "Проблема с закрытием issue на github",
+            json=issue_data,
+        )
 
     def get_all_labels(self) -> list[str]:
-        r = self.requests.get(self.LABELS_URL, json.dumps({})).json()
+        r = self._request_json(self.requests.get, self.LABELS_URL, "Не удалось получить метки GitHub")
         return [x["name"] for x in r]
 
     @property

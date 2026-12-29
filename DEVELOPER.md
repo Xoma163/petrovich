@@ -91,7 +91,7 @@ The application expects all of the following to exist:
 - `.env`
 - Telegram bot credentials
 - Sentry DSN
-- GitHub token for issue automation
+- GitHub App installation and private key for outbound issue automation
 - ImgBB key for image upload in GitHub issue/comment flows
 - Fernet secret for encrypted stored GPT keys
 
@@ -906,6 +906,26 @@ Capabilities discovered:
 - notify users in Telegram when issue state/comments/labels change
 - allow users to reply to developer comments through Telegram
 
+Outbound issue requests use a GitHub App installation, not a personal `GITHUB_TOKEN`.
+Before deploying, install the app on `Xoma163/petrovich` with Issues read/write. Set
+`GITHUB_APP_CLIENT_ID`, `GITHUB_APP_INSTALLATION_ID` (not the App ID), and
+`GITHUB_APP_PRIVATE_KEY_PATH` in each environment. Keep the PEM outside the checkout and
+web roots, readable only by the service account. No user OAuth flow or client secret is needed.
+The connector signs a short-lived JWT and requests a token scoped to this repository and Issues
+write access. It caches the token encrypted with the existing Fernet key for 55 minutes in Redis.
+There is no refresh job. Only HTTP 401 permits a single retry; never retry a write on timeout.
+Keep `log=False` on token exchanges and issue requests. The REST API version is `2026-03-10`;
+use `assignees` for writes and accept legacy `assignee` in webhook payloads.
+
+Keep the existing repository webhook, not a second subscription on the app. Configure the same
+random `GITHUB_WEBHOOK_SECRET` in the repository webhook and on the server. When configured,
+the bot verifies `X-Hub-Signature-256` before parsing the request. An empty setting preserves
+legacy unsigned delivery; repository and login checks alone do not authenticate a webhook.
+Inbound webhook parsing needs no outbound token. Only comments from `Xoma163` on issues opened by that account
+or `petrovich-bot[bot]` are relayed to Telegram. If the app is renamed, update `GithubAPI.BOT_LOGIN`.
+Images still use ImgBB. Test with `python manage.py test apps.connectors.test_github_app apps.connectors.test_github_issue`;
+these tests mock GitHub and do not send Telegram notifications.
+
 GitHub issue authors are recovered only from a standalone, generated footer line with a numeric profile
 ID. Keep that regex anchored to lines so malformed issue bodies cannot cause quadratic backtracking;
 an empty/null GitHub body has no author. This footer lookup is metadata parsing, not authentication.
@@ -991,7 +1011,10 @@ From the codebase and example env:
 - `HERMES_API_KEY` (optional; required to use `/hermes`, equal to the Hermes API server key)
 - `DISK_SAVE_PATH`
 - `IMGBB_API_KEY`
-- `GITHUB_TOKEN`
+- `GITHUB_APP_CLIENT_ID`
+- `GITHUB_APP_INSTALLATION_ID`
+- `GITHUB_APP_PRIVATE_KEY_PATH`
+- `GITHUB_WEBHOOK_SECRET` (existing repository webhook, independent of the app private key)
 - `CHROME_BINARY` (optional explicit Selenium Chrome executable)
 - `CHROMEDRIVER_BINARY` (optional explicit Selenium ChromeDriver executable)
 
